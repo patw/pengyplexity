@@ -73,6 +73,10 @@ class ChatResponse:
     tool_calls: List[ToolCall] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
     raw: Any = None
+    #: Why the model stopped: "stop" (finished), "length" (budget exhausted — with a
+    #: reasoning model this can mean the visible answer never got written), "tool_calls",
+    #: etc. None when the backend did not report one.
+    finish_reason: Optional[str] = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -496,6 +500,7 @@ class OpenAIModelClient(ModelClient):
             tool_calls=tool_calls,
             usage=usage,
             raw=response,
+            finish_reason=(response.choices[0].finish_reason if response.choices else None),
         )
 
     def stream_chat(
@@ -542,6 +547,7 @@ class OpenAIModelClient(ModelClient):
         partial: Dict[int, Dict[str, str]] = {}
         usage: Dict[str, int] = {}
 
+        finish_reason: Optional[str] = None
         for chunk in stream:
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage:
@@ -552,6 +558,9 @@ class OpenAIModelClient(ModelClient):
                 }
             if not chunk.choices:
                 continue
+            fr = getattr(chunk.choices[0], "finish_reason", None)
+            if fr:
+                finish_reason = fr
             delta = getattr(chunk.choices[0], "delta", None)
             if delta is None:
                 continue
@@ -609,7 +618,9 @@ class OpenAIModelClient(ModelClient):
         # lockstep means the stored/persisted answer and the assistant
         # history never disagree with the tokens the client already has.
         text = "".join(shown_parts)
-        return ChatResponse(content=text, tool_calls=tool_calls, usage=usage)
+        return ChatResponse(
+            content=text, tool_calls=tool_calls, usage=usage, finish_reason=finish_reason
+        )
 
     def generate_title(self, text: str) -> str:
         """Make a tiny LLM call to produce a short thread title.
