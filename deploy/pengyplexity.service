@@ -1,0 +1,28 @@
+[Unit]
+Description=Pengyplexity — sandboxed Perplexity-style Q&A web app (moved off miniserv 2026-11-26)
+Documentation=file:%h/apps/pengyplexity/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/pengyplexity
+EnvironmentFile=%h/.config/pengyplexity/pengyplexity.env
+Environment=PYTHONUNBUFFERED=1
+# The code sandbox needs bwrap on PATH. PengyOS Server ships none, so it lives in
+# ~/.local/bin (with libselinux alongside - see the bwrap wrapper there). Without this,
+# run_bash/run_python fail with "No such file or directory: 'bwrap'".
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+# Deliberately still Flask's own runner: this app streams SSE, and swapping in waitress is a
+# separate, verifiable change. One variable at a time.
+ExecStart=%h/apps/pengyplexity/.venv/bin/flask --app pengyplexity.app:create_app run --host=10.0.23.6 --port=8103
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+SyslogIdentifier=pengyplexity
+TimeoutStopSec=20
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

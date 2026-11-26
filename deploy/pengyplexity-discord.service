@@ -1,0 +1,22 @@
+[Unit]
+Description=Pengyplexity Discord bot (moves with the web app — same project, same data dir)
+Documentation=file:%h/apps/pengyplexity/DISCORD.md
+After=network-online.target pengyplexity.service
+Wants=network-online.target pengyplexity.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/pengyplexity
+EnvironmentFile=%h/.config/pengyplexity/discord.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/apps/pengyplexity/.venv/bin/pengyplexity-discord
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+SyslogIdentifier=pengyplexity-discord
+TimeoutStopSec=20
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target
