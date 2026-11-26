@@ -956,7 +956,7 @@ wheels = [
 
 [[package]]
 name = "moofile"
-version = "1.2.2"
+version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -966,11 +966,11 @@ dependencies = [
     { name = "sortedcontainers" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ac/e7/be955ebeb59ee63931b21fb6495756490a3320f88e70d6b510922a605bea/moofile-1.2.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:780309fa491f841ee747cd45ee8ec7fef165268e213760d3e2c4214bf1da8564", size = 11851162, upload-time = "2026-08-18T11:45:31.929Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/f4/eaf84b0188107c56bb97ff3dc63f5985ebbef97e6afe3ca57c882e029b3b/moofile-1.2.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6778825d7541fd4a0206e91143a5b876bf04048948fa1b05c93df14aa708f84f", size = 14717073, upload-time = "2026-08-18T11:45:34.797Z" },
-    { url = "https://files.pythonhosted.org/packages/45/be/32f1ded18715bd05e80472959f74c7a66d8453d921c1ebd1bd850799f5f7/moofile-1.2.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:5107bb696556248819b25a0a9460314cf1d231e6eff7489300312fc31785c480", size = 13512623, upload-time = "2026-08-18T11:45:38.016Z" },
-    { url = "https://files.pythonhosted.org/packages/85/c5/5cb0c37276382d8dc8a93d4a562bdec41b89fb7fa3b8bbca5b3c651d05c2/moofile-1.2.2-cp310-abi3-win_amd64.whl", hash = "sha256:3328034ddbfe50df7b9b4cc44d2c6e6025cdeeea97ee80f574327269727bd1a1", size = 10724062, upload-time = "2026-08-18T11:45:44.46Z" },
-    { url = "https://files.pythonhosted.org/packages/b6/fb/cd12d69c0723e8fbb4fc22a4baf51f88b0519e1585c479251c29212920cb/moofile-1.2.2-py3-none-any.whl", hash = "sha256:2ea5817609d90f98da9aabf7bf1a85b4de713b8e9fc2488efe24eea2cf5f713f", size = 46239, upload-time = "2026-08-18T11:45:46.284Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/4a/5f180ce50500d8d5f4c32ecd0c944b5fd160641fa41f497e8fd46219ad4e/moofile-1.3.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:0b3a374dece4d4cadc7e4493f3f74da9b7186e8b1e368b32cd80e31fd11ca9a0", size = 11959114, upload-time = "2026-10-20T01:20:50.047Z" },
+    { url = "https://files.pythonhosted.org/packages/26/d6/736d4bf480ab98a7d2d19420b8118036e447376a40a20fc989ea18414517/moofile-1.3.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:8ec8bd686971d0458eb8d200ca5fb58a803638d978afef3c563a9beb3e68f802", size = 14837515, upload-time = "2026-10-20T01:20:53.344Z" },
+    { url = "https://files.pythonhosted.org/packages/59/4d/0d3c5a4b7891798ad31301d25ced10f4fd8d6860a9799b203fc248d63c0b/moofile-1.3.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:b033aca227280905196781fd648898e78a5dc082091834bbd1790ac73e8585f8", size = 13624591, upload-time = "2026-10-20T01:20:56.315Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/d9/c403d87f7c6da833205dc081089fb02d57d06f862602ec71b812a6ec250d/moofile-1.3.0-cp310-abi3-win_amd64.whl", hash = "sha256:b2a7273b61bdd689de613ba819df4926f2e39b547d5218fae230e7a4b1aa6729", size = 10827256, upload-time = "2026-10-20T01:20:59.742Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/2d/8e06d1cb34f189b3f87d0165c09d9aa789cf7d62f821942e69004f662071/moofile-1.3.0-py3-none-any.whl", hash = "sha256:5458c8a489f902dfd3611d04dd4fa20d9046af61780b4bcebb69eecd44c35fc2", size = 57644, upload-time = "2026-10-20T01:21:02.245Z" },
 ]
 
 [[package]]
@@ -1345,7 +1345,7 @@ requires-dist = [
     { name = "discord-py", marker = "extra == 'discord'", specifier = ">=2.4" },
     { name = "flask", specifier = ">=3.0" },
     { name = "markdown", specifier = ">=3.4" },
-    { name = "moofile", specifier = ">=1.2.1" },
+    { name = "moofile", specifier = ">=1.3.0" },
     { name = "openai", specifier = ">=1.0" },
     { name = "pillow", specifier = ">=10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },

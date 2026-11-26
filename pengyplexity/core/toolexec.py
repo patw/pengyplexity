@@ -64,6 +64,9 @@ _APP_ONLY_TOOL_NAMES = frozenset(
     {"make_chart", "generate_image", "edit_image", "create_report",
      "save_memory", "search_memory", "edit_memory", "delete_memory"}
 )
+# Every tool the server runs itself — names an API client's own tools may not
+# take (see core/clienttools.py).
+BUILTIN_TOOL_NAMES = SAFE_TOOLS | _APP_ONLY_TOOL_NAMES
 
 
 @dataclass
@@ -85,6 +88,11 @@ class ToolContext:
     thread_id: str = ""
     message_index: int = 0
     owner: str = ""
+    # Tenant namespace for memories inside this thread. The web app leaves it
+    # empty (the user's account-wide memories); the Discord bot sets it per
+    # guild, since every server shares one Pengyplexity account — see
+    # core/memory.py and turns.prime_tool_context.
+    scope: str = ""
     artifacts: List[Any] = field(default_factory=list)
     # Images produced this turn (by read_image, make_chart, generate_image,
     # edit_image), waiting to be attached to the conversation as a follow-up
@@ -782,7 +790,7 @@ def _save_memory(
         return "Both 'title' and 'summary' are required to save a memory."
     body = str(args.get("body") or "")
     tags = args.get("tags") or []
-    doc = memory_store.create(owner=context.owner, title=title, summary=summary, tags=tags, body=body)
+    doc = memory_store.create(owner=context.owner, scope=context.scope, title=title, summary=summary, tags=tags, body=body)
     return f"Saved memory '{doc['title']}' (id={doc['_id']})."
 
 
@@ -808,7 +816,7 @@ def _search_memory(
         min_signal = None
 
     found = memory_store.search(
-        context.owner, query, limit=limit, statuses=("active",), min_signal=min_signal
+        context.owner, query, limit=limit, statuses=("active",), scope=context.scope, min_signal=min_signal
     )
     if not found.results:
         # The advisory carries the denominators, so the model can say "nothing
@@ -863,11 +871,11 @@ def _edit_memory(
 
     # Read first so a wrong id is reported as such, and so the result can say
     # which fields actually moved rather than which were merely passed.
-    before = memory_store.get(memory_id, owner=context.owner)
+    before = memory_store.get(memory_id, owner=context.owner, scope=context.scope)
     if before is None:
         return _memory_not_found(memory_id)
 
-    doc = memory_store.update(memory_id, owner=context.owner, editor="assistant", **fields)
+    doc = memory_store.update(memory_id, owner=context.owner, editor="assistant", scope=context.scope, **fields)
     if doc is None:
         return _memory_not_found(memory_id)
 
@@ -891,10 +899,10 @@ def _delete_memory(
 
     # Fetch before deleting so the confirmation can name what is now gone —
     # after the delete there is nothing left to name.
-    doc = memory_store.get(memory_id, owner=context.owner)
+    doc = memory_store.get(memory_id, owner=context.owner, scope=context.scope)
     if doc is None:
         return _memory_not_found(memory_id)
-    if not memory_store.delete(memory_id, owner=context.owner):
+    if not memory_store.delete(memory_id, owner=context.owner, scope=context.scope):
         return f"Could not delete memory '{doc['title']}' (id={memory_id})."
     return f"Permanently deleted memory '{doc['title']}' (id={memory_id}). This cannot be undone."
 

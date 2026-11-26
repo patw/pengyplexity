@@ -16,9 +16,21 @@ only Flask-specific piece a caller supplies is how to build artifact URLs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
+log = logging.getLogger(__name__)
+
+#: Shown to the user when a turn produced no content at all. Deliberately visible: a blank
+#: bubble is indistinguishable from a broken bot, which is how this bug hid for so long.
+NO_ANSWER_NOTE = (
+    "_⚠️ No answer came back — the model returned no content this turn. "
+    "Try again; if it keeps happening, an admin should check the model settings._"
+)
+
+from .core.attachments import prepare_attachment_context
 from .core.streaming import StreamEvent, agent_events
 from .sandbox import confine
 
@@ -47,6 +59,15 @@ class Turn:
     new_title: Optional[str] = None
     # Where this turn's assistant message will land in the thread.
     answer_index: int = 0
+    # Tools the API client runs itself this turn (core/clienttools.py).
+    client_tools: Any = None
+    # Files the user attached to the question (core/attachments.py). The
+    # stored message keeps the metadata; the agent gets *agent_question* (the
+    # question plus a manifest/inline text) and *images* (encoded for a
+    # vision model).
+    attachments: List[Dict[str, Any]] = field(default_factory=list)
+    agent_question: str = ""
+    images: List[Any] = field(default_factory=list)
 
     @property
     def tool_context(self):
@@ -61,8 +82,14 @@ def begin_turn(
     question: str,
     exclusive: bool = False,
     max_active: int = 0,
+    client_tools: Optional[List[Dict[str, Any]]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Turn:
     """Start a turn in *thread_id* (which the caller has checked *user* owns).
+
+    *client_tools* are validated function schemas for tools the caller runs
+    itself (see core/clienttools.py); they are offered to the model for this
+    turn only, alongside the agent's own.
 
     Raises :class:`AgentUnavailable`, or — from the cancel registry, before
     anything is written — :class:`~pengyplexity.core.cancel.TurnInProgress`
@@ -81,7 +108,12 @@ def begin_turn(
     # must do so before the question lands in the thread.
     cancel = state.cancels.start(owner, thread_id, exclusive=exclusive, max_active=max_active)
     try:
-        updated = store.append_message(thread_id, "user", question)
+        attachment_dicts = [
+            a.to_dict() if hasattr(a, "to_dict") else dict(a) for a in (attachments or [])
+        ]
+        updated = store.append_message(
+            thread_id, "user", question, attachments=attachment_dicts
+        )
         if updated is None:
             raise ThreadGone(thread_id)
         new_title = maybe_name_thread(state, thread_id, question)
@@ -97,6 +129,11 @@ def begin_turn(
         # in the tool result, leaking the real host username straight past the
         # sandbox.
         agent.workspace.mkdir(parents=True, exist_ok=True)
+        # Files the user attached (saved by the caller before this point) —
+        # text is inlined into the question the model sees, images are encoded
+        # for the vision model. The stored message keeps only the metadata.
+        extra, images = prepare_attachment_context(agent.workspace, attachment_dicts)
+        agent_question = f"{question}\n{extra}" if extra else question
         prime_tool_context(agent, thread_id, state)
         settings = apply_effective_settings(state, agent, username=owner)
         history = thread_history(
@@ -106,6 +143,19 @@ def begin_turn(
         # The token also reaches the sandbox runner (via the tool context) so
         # Stop kills a running script instead of waiting out the timeout.
         agent.cancel = cancel
+        session = None
+        if client_tools:
+            from .core.clienttools import ClientToolSession
+
+            session = ClientToolSession(
+                state.pending_calls, owner, thread_id, client_tools,
+                timeout=state.config.client_tool_timeout,
+                cancel=cancel,
+                max_chars=int(settings["tool_output_max_chars"]),
+            )
+        # Set even when there are none, so a reused agent never keeps the
+        # previous turn's.
+        agent.client_tools = session
         turn = Turn(
             state=state,
             owner=owner,
@@ -116,6 +166,10 @@ def begin_turn(
             history=history,
             new_title=new_title,
             answer_index=len(updated.get("messages") or []),
+            client_tools=session,
+            attachments=attachment_dicts,
+            agent_question=agent_question,
+            images=images,
         )
         if turn.tool_context is not None:
             turn.tool_context.cancel = cancel
@@ -129,8 +183,8 @@ def run_turn(
     turn: Turn,
     artifact_links: Callable[[Any], Dict[str, str]],
 ) -> Iterator[StreamEvent]:
-    """Run *turn*, yielding ``title`` / ``activity`` / ``token`` / ``done`` /
-    ``artifact`` / ``error`` events.
+    """Run *turn*, yielding ``title`` / ``activity`` / ``token`` /
+    ``client_tool_call`` / ``done`` / ``artifact`` / ``error`` events.
 
     *artifact_links(record)* returns the URL fields for one artifact event
     (``url``, ``download_url``); it runs while the generator is being
@@ -148,7 +202,12 @@ def run_turn(
     try:
         if turn.new_title:
             yield StreamEvent("title", {"title": turn.new_title})
-        for event in agent_events(turn.agent, turn.question, history=turn.history):
+        for event in agent_events(
+            turn.agent,
+            turn.agent_question or turn.question,
+            history=turn.history,
+            images=turn.images or None,
+        ):
             if event.event == "token":
                 collected.append(event.data.get("content", ""))
             elif event.event == "error":
@@ -187,6 +246,9 @@ def run_turn(
                 state.store, turn.thread_id, turn.agent, collected, turn.cancel,
                 interrupted=True, failed=failed,
             )
+        if turn.client_tools is not None:
+            # A call the client hung up on mid-flight must not outlive the turn.
+            turn.client_tools.close()
         state.cancels.finish(turn.owner, turn.thread_id, turn.cancel)
 
 
@@ -215,6 +277,18 @@ def persist_answer(
         note = "_[Error]_"
     else:
         note = ""
+
+    if not answer and not note:
+        # The model produced nothing, and nothing failed or stopped. Persisting an empty
+        # assistant message hides that completely: the web UI shows a blank reply, the
+        # Discord bot has nothing to relay, and the journal says nothing at all.
+        log.warning(
+            "turn produced no content: thread=%s finish_reason=%s usage=%s",
+            thread_id,
+            getattr(agent, "_last_finish_reason", None),
+            getattr(agent, "_last_usage", None),
+        )
+        answer = NO_ANSWER_NOTE
 
     if note:
         if not answer and not stopped:
@@ -255,6 +329,9 @@ def prime_tool_context(agent, thread_id: str, state) -> None:
     context.thread_id = thread_id
     context.message_index = len(thread.get("messages", [])) if thread else 0
     context.owner = thread.get("owner", "") if thread else ""
+    # The memory namespace this thread reads and writes. Threads created
+    # before scopes existed (and every web thread) leave it empty.
+    context.scope = (thread.get("scope") if thread else "") or ""
     context.artifacts = []
 
 

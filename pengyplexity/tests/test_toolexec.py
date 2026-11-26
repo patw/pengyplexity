@@ -332,3 +332,29 @@ class TestDownloadLimits:
         executor("download_file", {"url": "https://example.com/f.bin"}, ws)
         assert captured["ua"] == "CustomUA/2.0"
         assert captured["timeout"] == 42
+
+
+def test_memory_tools_are_bound_to_the_turns_scope(ws, memory_store):
+    """A Discord guild's memories stay in that guild (see core/memory.py)."""
+    runner = FakeRunner()
+    ex = build_tool_executor(runner, FakeSearchService(results=[]), memory_store=memory_store)
+    ex.context.owner = "pengybot"
+    ex.context.scope = "guild:rf"
+
+    out = ex(
+        "save_memory",
+        {"title": "RF roster", "summary": "Random Forest members and roles."},
+        ws,
+    )
+    assert "Saved memory 'RF roster'" in out
+
+    # The other server's turn sees nothing of it.
+    ex.context.scope = "guild:jg"
+    assert "surfaced 0" in ex("search_memory", {"query": "Random Forest members"}, ws)
+    assert memory_store.list("pengybot", scope="guild:jg") == []
+
+    # Nor does the account-wide (web) namespace.
+    assert memory_store.list("pengybot") == []
+    assert [d["title"] for d in memory_store.list("pengybot", scope="guild:rf")] == [
+        "RF roster"
+    ]

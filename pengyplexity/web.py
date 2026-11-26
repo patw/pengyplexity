@@ -36,6 +36,7 @@ from flask import (
 
 from .app import get_state
 from .core.apikeys import TooManyKeysError
+from .core.attachments import AttachmentError, prepare_attachment_context, save_uploaded_files
 from .core.auth import (
     AuthService,
     InvalidCredentialsError,
@@ -225,16 +226,29 @@ def ask(thread_id: str):
         request.headers.get("Accept", "").startswith("text/event-stream")
         or request.args.get("stream") == "1"
     )
+    # Files posted with the question (the composer's paperclip). Saved into
+    # the thread's confined workspace so the agent's own tools can open them;
+    # a size/count refusal is returned as a readable 400 instead of silently
+    # dropping the file.
+    workspace = confine.workspace(
+        user["username"], thread_id, base=get_state(current_app).config.workspace_root()
+    )
+    try:
+        saved = save_uploaded_files(workspace, request.files.getlist("files"))
+    except AttachmentError as e:
+        return str(e), 400
+    attachments = [item.to_dict() for item in saved]
+
     if wants_stream:
-        return _ask_stream(thread_id, user, question)
+        return _ask_stream(thread_id, user, question, attachments)
 
     # Store the user's question.
-    store.append_message(thread_id, "user", question)
+    store.append_message(thread_id, "user", question, attachments=attachments)
 
     # Name the thread from the first question, if it's still an untitled/blank one.
     _maybe_name_thread(store, thread_id, question)
 
-    answer, sources = _run_agent(thread_id, user, question)
+    answer, sources = _run_agent(thread_id, user, question, attachments)
 
     # Store the assistant's answer.
     store.append_message(
@@ -254,7 +268,7 @@ def ask(thread_id: str):
     )
 
 
-def _run_agent(thread_id: str, user, question: str):
+def _run_agent(thread_id: str, user, question: str, attachments=None):
     """Pin the agent to *thread_id*'s workspace, run it on *question*, and
     return ``(answer, sources)``. Used by the non-streaming ask path."""
     state = get_state(current_app)
@@ -268,12 +282,16 @@ def _run_agent(thread_id: str, user, question: str):
     # Created up front so the first tool call can't hit a missing directory
     # and leak the host path — see turns.begin_turn.
     agent.workspace.mkdir(parents=True, exist_ok=True)
+    extra, images = prepare_attachment_context(agent.workspace, attachments)
+    agent_question = f"{question}\n{extra}" if extra else question
     prime_tool_context(agent, thread_id, state)
     settings = apply_effective_settings(state, agent, username=user["username"])
     history = thread_history(
         state_store(current_app), thread_id, max_messages=int(settings["thread_history_messages"])
     )
-    result = agent.run(question, history=history)
+    result = agent.run(
+        agent_question, history=history, **({"images": images} if images else {})
+    )
     return result.answer, result.sources
 
 
@@ -285,7 +303,7 @@ _thread_history = thread_history
 _persist_answer = persist_answer
 
 
-def _ask_stream(thread_id: str, user, question: str):
+def _ask_stream(thread_id: str, user, question: str, attachments=None):
     """Return an SSE response streaming the agent's answer for *thread_id*.
 
     The turn itself — storing the question, naming the thread, registering it
@@ -298,7 +316,7 @@ def _ask_stream(thread_id: str, user, question: str):
 
     state = get_state(current_app)
     try:
-        turn = begin_turn(state, user, thread_id, question)
+        turn = begin_turn(state, user, thread_id, question, attachments=attachments)
     except AgentUnavailable as e:
         return make_sse_response(iter([sse_error(f"[{e}]")]))
     except ThreadGone:
@@ -420,6 +438,62 @@ def download_artifact(thread_id: str, artifact_id: str):
         mimetype=mimetype,
         as_attachment=not inline,
         download_name=confined.name,
+    )
+
+
+@web_bp.route("/chat/<thread_id>/uploads/<filename>")
+def thread_upload(thread_id: str, filename: str):
+    """Serve a file the user attached to a question in *thread_id*.
+
+    Served **only** if the request is authenticated, the user owns the
+    thread, the filename is one the thread's own messages record as an
+    attachment, and the resolved path stays inside the workspace. That last
+    rule is the escape guard: an attachment record can never be turned into
+    a read of another path.
+    """
+    user = _require_login()
+    if user is None:
+        return redirect(url_for("web.login"))
+
+    store = state_store(current_app)
+    thread = store.get_thread(thread_id)
+    if thread is None or thread.get("owner") != user["username"]:
+        return "Thread not found", 404
+
+    # Only files this thread actually attached. The stored message is the
+    # allow-list, so a guessed name reads nothing.
+    meta = None
+    for message in thread.get("messages") or []:
+        for attachment in message.get("attachments") or []:
+            if attachment.get("filename") == filename:
+                meta = attachment
+                break
+        if meta is not None:
+            break
+    if meta is None:
+        return "Upload not found", 404
+
+    state = get_state(current_app)
+    workspace = confine.workspace(
+        user["username"], thread_id, base=state.config.workspace_root()
+    )
+    try:
+        confined = confine.resolve(workspace, f"uploads/{filename}")
+    except confine.OutsideWorkspaceError:
+        return "Upload path is outside the workspace", 403
+
+    if not confined.is_file():
+        return "Upload is missing", 404
+
+    mimetype = meta.get("mime") or mimetypes.guess_type(
+        confined.name
+    )[0] or "application/octet-stream"
+    return send_file(
+        confined,
+        mimetype=mimetype,
+        as_attachment=False,
+        download_name=confined.name,
+        conditional=True,
     )
 
 
@@ -621,7 +695,7 @@ def edit_memory(memory_id: str):
     if memory is None:
         return "Memory capability is not configured", 404
 
-    doc = memory.get(memory_id, owner=user["username"])
+    doc = memory.get(memory_id, owner=user["username"], scope="")
     if doc is None:
         return "Memory not found", 404
 
@@ -639,6 +713,7 @@ def edit_memory(memory_id: str):
                 memory_id,
                 owner=user["username"],
                 editor=user["username"],
+                scope="",
                 title=title,
                 summary=summary,
                 body=body,
@@ -660,7 +735,7 @@ def delete_memory(memory_id: str):
     state = get_state(current_app)
     memory = state.memory
     if memory is not None:
-        memory.delete(memory_id, owner=user["username"])
+        memory.delete(memory_id, owner=user["username"], scope="")
     return redirect(url_for("web.memories"))
 
 

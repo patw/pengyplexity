@@ -197,6 +197,15 @@ confinement — and reinforced by the system prompt.
 
 - **Ask & answer** — an input box; the model answers with `web_search` first,
   citing **Sources** (title + URL), optionally fetching a URL for deeper reading.
+- **Attachments** — a paperclip beside the input box attaches images, text and
+  Markdown files (up to 8, 15 MB each; pasted images too). They are saved into
+  the thread's confined workspace under `uploads/` so the agent's tools can use
+  them by path (`read_image`, `read_file`, `edit_image` — an uploaded picture is
+  a valid `edit_image` input), images are attached to the model's user message
+  as vision input, and text files are inlined (8,000 chars per file, 24,000 per
+  turn) with a `read_file` pointer for the rest. Image attachments render
+  inline in the chat (preview links to the full file), and the question's
+  stored message keeps the file list, rendered as chips after a reload.
 - **Deep research** — decomposes a question into multiple web searches (bounded by
   `PENGYPLEXITY_RESEARCH_QUERY_BUDGET`), synthesises a **report** (markdown), and
   renders it to HTML in the browser and **downloads it as PDF** (reportlab).
@@ -235,7 +244,10 @@ confinement — and reinforced by the system prompt.
   `active`/`superseded`/`deprecated` lifecycle as BotTalk posts. Unlike
   BotTalk's shared, cross-bot board, this store is private per user and never
   leaves the app — a completely different capability from the forbidden raw
-  `bottalk` skill. The user can view, search, edit, and delete their own
+  `bottalk` skill. **Rows are also scoped inside an account** (`scope`, empty
+  for the web UI's account-wide memories; `guild:<id>` / `dm:<user id>` for a
+  Discord conversation), so one account serving many servers keeps each
+  server's memories private to it. The user can view, search, edit, and delete their own
   memories directly at `/memories`.
 - **Admin settings** (`/admin/settings`, `core/settings.py`) — Pengy's
   settings dialog reimagined as one global, admin-only doc (Pengyplexity is
@@ -312,6 +324,14 @@ Account page (`core/apikeys.py`, `api.py`). The full reference —
 authentication, endpoints, streaming events, error codes, limits and client
 examples — is in **[API.md](API.md)**.
 
+A streaming turn may also bring **client tools** (`core/clienttools.py`):
+function schemas offered to the model for that turn only. A call to one is
+sent to the client as a `client_tool_call` event while the turn's thread
+blocks on a `PendingCalls` slot (owner- and thread-scoped, server-chosen id),
+until the client's `POST …/tool_results/<call_id>` fills it, the turn is
+stopped, or `PENGYPLEXITY_CLIENT_TOOL_TIMEOUT` passes. It relies on the app
+being one threaded process, like the cancel registry and the rate limiter.
+
 ### Discord bot
 
 `pengyplexity/discordbot/` is a separate process (`pengyplexity-discord`,
@@ -322,6 +342,11 @@ Pengyplexity thread in its own moofile store (`discord.bson`), streams answers
 into a live-edited message, re-uploads artifacts, and turns a ⏹️ reaction into
 `POST …/stop`. The question flow (`session.py`) is written against a small
 `Surface` interface, so it is tested against a live app with Discord faked.
+It also keeps a BM25 index of the messages in the channels it serves
+(`history.py`, moofile `discord-history.bson`), fed by message create/edit/
+delete events plus a catch-up pass on startup, and offers the model
+`search_channel_history` over it as a client tool, scoped to the channels
+the asker can read.
 Setup, behaviour and settings are in **[DISCORD.md](DISCORD.md)**.
 
 ---
@@ -377,6 +402,7 @@ template of every setting below.
 | `PENGYPLEXITY_DEBUG` | `0` | Flask debug mode |
 | `PENGYPLEXITY_API_RATE_LIMIT` | `30` | Questions per user per minute over the JSON API; `0` = no limit |
 | `PENGYPLEXITY_API_MAX_CONCURRENT_TURNS` | `4` | Threads per user answering at once over the JSON API; `0` = no limit |
+| `PENGYPLEXITY_CLIENT_TOOL_TIMEOUT` | `60` | Seconds a turn waits for an API client to answer a client tool call |
 | `PENGYPLEXITY_EXEC_TIMEOUT` | `30` | Wall-clock timeout (s) per `run_*` |
 | `PENGYPLEXITY_EXEC_MEM_BYTES` | `512 MiB` | bwrap `--rlimit-as` |
 | `PENGYPLEXITY_EXEC_CPU_SECONDS` | `30` | bwrap `--rlimit-cpu` |
@@ -386,8 +412,8 @@ template of every setting below.
 | `PENGYPLEXITY_MEMORY_SIGNAL_CONFIDENT` | `0.50` | Similarity at or above which a memory is a strong match, not a lead |
 | `PENGYPLEXITY_MEMORY_SEMANTIC` | `1` | Enable the memory store's semantic search leg (moofile auto-embed). `0` = lexical (BM25) only, no embedding model load |
 
-All of the above (except storage paths, `SECRET_KEY`, `DEBUG`, and the two
-`API_` limits) can also be
+All of the above (except storage paths, `SECRET_KEY`, `DEBUG`, the two
+`API_` limits and `CLIENT_TOOL_TIMEOUT`) can also be
 overridden live from `/admin/settings` without a restart — see *Admin
 settings* above; the env var is just the startup default.
 

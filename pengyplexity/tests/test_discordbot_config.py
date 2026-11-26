@@ -21,6 +21,9 @@ ALL_VARS = (
     "PENGYPLEXITY_DISCORD_IMAGES",
     "PENGYPLEXITY_DISCORD_USER_RATE_LIMIT",
     "PENGYPLEXITY_DISCORD_MAX_UPLOAD_MB",
+    "PENGYPLEXITY_DISCORD_SEARCH",
+    "PENGYPLEXITY_DISCORD_SEARCH_INDEX",
+    "PENGYPLEXITY_DISCORD_BACKFILL",
 )
 
 
@@ -49,6 +52,19 @@ def test_defaults(env, tmp_path):
     assert cfg.send_images is True
     assert cfg.user_rate_limit == 6
     assert cfg.max_upload_bytes == 10 * 1024 * 1024
+    assert cfg.search is True
+    assert cfg.search_index_path == tmp_path / ".pengyplexity" / "discord-history.bson"
+    assert cfg.backfill == 1000
+
+
+def test_search_settings(env, tmp_path):
+    env.setenv("PENGYPLEXITY_DISCORD_SEARCH", "0")
+    env.setenv("PENGYPLEXITY_DISCORD_SEARCH_INDEX", "~/idx/history.bson")
+    env.setenv("PENGYPLEXITY_DISCORD_BACKFILL", "-5")
+    cfg = load_bot_config()
+    assert cfg.search is False
+    assert cfg.search_index_path == tmp_path / "idx" / "history.bson"
+    assert cfg.backfill == 0
 
 
 def test_secrets_stay_out_of_repr(env):

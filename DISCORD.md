@@ -41,6 +41,10 @@ host or on any machine that can reach the app.
   answered there**, up to `PENGYPLEXITY_DISCORD_HISTORY`. Only the new ones:
   everything older is already in the Pengyplexity thread, so the same text is
   never paid for twice.
+- **It can search further back.** Every message in the channels it serves
+  goes into a local search index, and the agent has a
+  `search_channel_history` tool over it, for "what did Sam say about the
+  deploy last week?". See [Searching channel history](#searching-channel-history).
 - **Everyone is named.** Each message is attributed to its author's alias and
   unique `@handle`, the people in the conversation are listed once with their
   permanent Discord ids, and the question says who asked. Without this the
@@ -52,10 +56,17 @@ host or on any machine that can reach the app.
 - The bot keeps a small map from Discord conversations to thread ids in
   `~/.pengyplexity/discord.bson`, so conversations survive restarts. If a
   thread is deleted in the web UI, the next message there starts a new one.
-- **Everyone on Discord shares that one account.** They share its threads,
-  its memories and its API rate limit. That is why the bot gets a dedicated
-  user and not your own account. It also warns at startup if the key belongs
-  to an admin.
+- **Everyone on Discord shares that one account.** They share its threads
+  and its API rate limit. That is why the bot gets a dedicated user and not
+  your own account, and it warns at startup if the key belongs to an admin.
+- **Memories are per server.** The bot creates a thread per Discord
+  conversation with a memory scope of `guild:<guild id>` (or `dm:<user id>`
+  in a direct message), and the memory tools only read and write that scope.
+  One server's memories cannot surface in another, even though both use the
+  same account. The web UI's account-wide memories are a separate scope the
+  bot never reads. A conversation linked before scopes existed is restarted
+  in its server's scope on the next message — the old thread stays in the
+  web UI but is no longer used.
 
 ## Setup
 
@@ -159,6 +170,45 @@ every turn. And a link pasted in the *same* message that mentions the bot is
 only seen if the URL itself ends in `.png`/`.jpg`/etc., because Discord
 attaches the embed a moment after the message arrives.
 
+### Searching channel history
+
+The recent messages sent with each question only reach back to the bot's last
+answer. For anything older the agent can call `search_channel_history`, which
+looks words up (BM25) in an index the bot keeps of everything posted in the
+channels it serves. It can narrow by person (`@handle` or display name) and
+by date, and list a person's latest messages with no search words at all.
+Results carry a link to each message, which the answer can cite.
+
+- **The index is local to the bot**, a moofile store at
+  `<data dir>/discord-history.bson`. Discord does not let a bot account use
+  its own message search, and the Pengyplexity server never sees a Discord
+  token: the model's call comes back to the bot over the API (a [client
+  tool](API.md#client-tools)), the bot runs the search, and only the matching
+  messages go to the model.
+- **It only searches what the person asking can read.** By default it looks
+  in the channel the question was asked in, plus that channel's threads. Asked to
+  search the server, it covers every channel the asker has *Read Message
+  History* in, checked at the moment of the search.
+- **What is kept:** the text of messages in the channels the bot answers in
+  (all of them unless `PENGYPLEXITY_DISCORD_CHANNELS` is set), and in their
+  public threads, with author, time and attachment names. Other bots'
+  messages are included, since an announcement is worth finding later.
+  **Not kept:** DMs, private threads, the bot's own answers (they are already
+  in their Pengyplexity thread), and system notices.
+- **Edits and deletes follow.** An edited message is re-indexed, and a deleted
+  one is dropped, bulk deletes included.
+- **On startup it catches up.** The first run reads the last
+  `PENGYPLEXITY_DISCORD_BACKFILL` messages (1,000 by default) of every channel
+  and active thread it can read. Later starts read only what was posted while
+  it was offline, newest first, so the gap closes from the present. This runs
+  in the background and the bot answers questions meanwhile. Archived threads
+  are not read back.
+
+This is a copy of your server's messages on the bot's disk. If you don't
+want that, set `PENGYPLEXITY_DISCORD_SEARCH=0`: nothing is indexed and the
+tool is not offered. Delete `discord-history.bson` (and its sidecar files) to
+forget what was already indexed.
+
 Questions sent while the conversation is still answering get a ⏳ reaction
 and are answered in order. Answers never ping anyone: `@everyone` or a user
 mention in an answer is shown as text only.
@@ -230,6 +280,9 @@ appear are the ones the model chose to write into the answer.
 | `PENGYPLEXITY_DISCORD_USER_RATE_LIMIT` | `6` | Questions per Discord user per minute; `0` = no limit |
 | `PENGYPLEXITY_DISCORD_MAX_UPLOAD_MB` | `10` | Largest artifact to attach (Discord's limit depends on the server's boosts) |
 | `PENGYPLEXITY_DISCORD_STATE` | `<data dir>/discord.bson` | The conversation map |
+| `PENGYPLEXITY_DISCORD_SEARCH` | `1` | Keep a search index of the channels' messages and give the agent `search_channel_history`; `0` = neither |
+| `PENGYPLEXITY_DISCORD_SEARCH_INDEX` | `<data dir>/discord-history.bson` | The search index |
+| `PENGYPLEXITY_DISCORD_BACKFILL` | `1000` | Messages per channel read into the index on startup; `0` = only index what arrives while running |
 
 The bot is also subject to the server's per-user API limits,
 `PENGYPLEXITY_API_RATE_LIMIT` and `PENGYPLEXITY_API_MAX_CONCURRENT_TURNS`.
@@ -299,6 +352,15 @@ warning. Check `PENGYPLEXITY_DISCORD_THREAD_OVER` isn't `0`.
 *Read Message History* in that channel, and `PENGYPLEXITY_DISCORD_HISTORY`
 above `0`. Note it only ever sees messages posted *after* its last answer
 there, so the very first question in a channel has little to go on.
+
+**It can't find something that was definitely said** — the index only holds
+what the bot has seen: messages since it joined, plus the startup catch-up
+(`PENGYPLEXITY_DISCORD_BACKFILL` per channel). It needs *Read Message
+History* to catch up, and older messages in a busy channel may predate the
+backfill. The search matches words, not meaning, so a different phrasing can
+miss. The asker also has to be able to read the channel it was said in. If
+the log shows the turn timing out waiting for the tool, raise
+`PENGYPLEXITY_CLIENT_TOOL_TIMEOUT` on the server.
 
 **It says it can't see an image** — the agent fetches the attachment from
 Discord itself, so the app's host needs outbound network access to

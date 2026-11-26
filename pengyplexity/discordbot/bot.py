@@ -26,6 +26,11 @@ turned into an embed, and a bare image URL in the text. They are collected
 from the room's recent messages too, not just the one that mentioned the bot,
 because "what is that thing in the screenshot above?" is an ordinary question.
 
+It can also look further back than that. Every message in the channels it
+serves goes into a local search index (:mod:`.history`), and the model gets a
+``search_channel_history`` tool over it — one the bot runs itself, limited to
+the channels the person asking can read.
+
 While a turn runs, the bot edits one progress message live: a penguin-flavoured
 status line, then the answer as it streams. There is no stop button — that is a
 web-UI affordance, and a reaction on a busy channel message is not one.
@@ -46,6 +51,7 @@ from ..core.ratelimit import RateLimiter
 from .apiclient import PengyplexityClient
 from .config import BotConfig
 from .conversations import ConversationMap, channel_key, dm_key, message_key, thread_key
+from .history import HistoryIndex, Scope, SearchTool
 from .render import (
     MOVED_TO_THREAD,
     Image,
@@ -99,7 +105,8 @@ async def verify_api(api: PengyplexityClient) -> dict:
     if user.get("is_admin"):
         log.warning(
             "The bot's API key belongs to an ADMIN account. Give the bot a dedicated "
-            "non-admin user: everyone on Discord shares that account's threads and memories."
+            "non-admin user: everyone on Discord shares that account's threads and "
+            "per-server memories, and an admin key can read the rest of the app."
         )
     return me
 
@@ -110,6 +117,7 @@ class PengyplexityBot(discord.Client):
         config: BotConfig,
         api: Optional[PengyplexityClient] = None,
         conversations: Optional[ConversationMap] = None,
+        history: Optional[HistoryIndex] = None,
     ) -> None:
         intents = discord.Intents.default()
         # Needed to read follow-ups in the bot's threads, which don't mention it.
@@ -123,6 +131,14 @@ class PengyplexityBot(discord.Client):
         self.api = api or PengyplexityClient(config.api_url, config.api_key)
         self.conversations = conversations or ConversationMap(config.state_path)
         self.user_limiter = RateLimiter(config.user_rate_limit)
+        if history is None and config.search:
+            path = config.search_index_path or config.state_path.with_name("discord-history.bson")
+            history = HistoryIndex(path)
+        self.history = history
+        self._caught_up = False
+        # Messages from here on reach the index live; the catch-up covers
+        # everything before.
+        self._started = discord.utils.utcnow()
         # Per-conversation lock + number of messages holding or awaiting it.
         self._locks: Dict[str, List] = {}
 
@@ -134,11 +150,18 @@ class PengyplexityBot(discord.Client):
         await super().close()
         await self.api.close()
         self.conversations.close()
+        if self.history is not None:
+            self.history.close()
 
     async def on_ready(self) -> None:
         log.info("Connected to Discord as %s (id %s).", self.user, self.user.id)
         if not self.config.allow_dms:
             log.info("DMs are off (PENGYPLEXITY_DISCORD_ALLOW_DMS=0).")
+        # on_ready fires again after every reconnect; one catch-up is enough,
+        # the live events cover the rest.
+        if self.history is not None and not self._caught_up:
+            self._caught_up = True
+            asyncio.create_task(self._catch_up())
 
     # -- Routing --------------------------------------------------------------
 
@@ -267,10 +290,151 @@ class PengyplexityBot(discord.Client):
             )
         return Route(message_key(message.id), channel, reply_to=message)
 
+    # -- Search index -----------------------------------------------------------
+
+    def _indexable(self, channel) -> bool:
+        """Whether messages in *channel* go into the search index: the guild
+        channels the bot serves and their public threads — never a DM, and
+        never a private thread, whose members the index cannot check."""
+        if getattr(channel, "guild", None) is None or isinstance(channel, discord.DMChannel):
+            return False
+        if isinstance(channel, discord.Thread) and channel.is_private():
+            return False
+        return self._channel_allowed(channel)
+
+    def _record(self, msg: discord.Message) -> Optional[dict]:
+        """The index record for *msg*, or None for one not worth keeping: the
+        bot's own answers (already in their Pengyplexity thread), system
+        notices like joins and pins, and messages with nothing to search."""
+        if self.user is not None and msg.author.id == self.user.id:
+            return None
+        if msg.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return None
+        channel = msg.channel
+        if not self._indexable(channel):
+            return None
+        text = self._clean(msg)
+        names = [a.filename for a in msg.attachments]
+        if names:
+            text = " ".join([text, *(f"[attached {n}]" for n in names)]).strip()
+        if not text:
+            return None
+        speaker = _speaker(msg.author)
+        return {
+            "message_id": msg.id,
+            "channel_id": channel.id,
+            # A thread's messages are filed under its parent channel, so a
+            # search of "this channel" also covers the threads off it.
+            "room_id": getattr(channel, "parent_id", None) or channel.id,
+            "guild_id": msg.guild.id if msg.guild else 0,
+            "channel_name": getattr(channel, "name", "") or "",
+            "author_id": msg.author.id,
+            "author_name": speaker.display_name,
+            "author_handle": speaker.username,
+            "content": text,
+            "created": msg.created_at,
+        }
+
+    def _index(self, message: discord.Message) -> None:
+        if self.history is None:
+            return
+        record = self._record(message)
+        if record is not None:
+            self.history.add(record)
+
+    async def _catch_up(self) -> None:
+        """Read recent history into the index: on the first run, the last
+        ``backfill`` messages of each channel; after that, what was posted
+        while the bot was away (newest first, so a long absence keeps the
+        latest messages rather than the oldest)."""
+        limit = self.config.backfill
+        if limit <= 0 or self.history is None:
+            return
+        added = 0
+        started = discord.utils.time_snowflake(self._started)
+        try:
+            for guild in self.guilds:
+                me = guild.me
+                for channel in [*guild.channels, *guild.threads]:
+                    if not hasattr(channel, "history") or not self._indexable(channel):
+                        continue
+                    perms = channel.permissions_for(me)
+                    if not (perms.read_messages and perms.read_message_history):
+                        continue
+                    newest = self.history.newest_id(channel.id, below=started)
+                    after = discord.Object(newest) if newest else None
+                    batch = []
+                    try:
+                        async for msg in channel.history(limit=limit, after=after, oldest_first=False):
+                            record = self._record(msg)
+                            if record is not None:
+                                batch.append(record)
+                    except discord.HTTPException as e:
+                        log.debug("Could not read history in %s: %s", channel, e)
+                    added += self.history.add_many(batch)
+        except Exception:
+            log.exception("Catching up the search index failed")
+        log.info(
+            "Search index caught up: %d new message(s), %d in all.", added, self.history.count()
+        )
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        if self.history is None or "content" not in payload.data:
+            return  # nothing searchable changed (an embed resolving, say)
+        message = getattr(payload, "message", None)
+        if message is None:
+            return
+        record = self._record(message)
+        if record is None:
+            self.history.delete([payload.message_id])
+        elif not self.history.edit(payload.message_id, record["content"]):
+            self.history.add(record)
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        if self.history is not None:
+            self.history.delete([payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        if self.history is not None:
+            self.history.delete(payload.message_ids)
+
+    def _search_tool(self, message: discord.Message) -> Optional[SearchTool]:
+        """The history search for a question asked in *message*, or None where
+        there is nothing it may search (a DM, an unindexed channel)."""
+        channel = message.channel
+        if self.history is None or not self._indexable(channel):
+            return None
+        room = getattr(channel, "parent_id", None) or channel.id
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        here = f"#{getattr(parent, 'name', None) or 'this channel'}"
+        asker = message.author
+
+        def scopes(name: str) -> Scope:
+            guild = message.guild
+            if name != "server" or guild is None or not isinstance(asker, discord.Member):
+                return Scope((room,), here)
+            rooms = []
+            for c in guild.channels:
+                if isinstance(c, discord.CategoryChannel) or not self._channel_allowed(c):
+                    continue
+                # Re-read at search time, not when the question arrived: a
+                # permission revoked since then already applies.
+                perms = c.permissions_for(asker)
+                if perms.read_messages and perms.read_message_history:
+                    rooms.append(c.id)
+            return Scope(tuple(rooms) or (room,), f"the channels {_speaker(asker).label} can read")
+
+        return SearchTool(self.history, scopes, here, exclude=[message.id])
+
     # -- Events ---------------------------------------------------------------
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot or self.user is None:
+        if self.user is None:
+            return
+        # Everyone's messages, other bots' included: an announcement a bot
+        # posted is as worth finding later as anything a person said.
+        self._index(message)
+        if message.author.bot:
             return
         route = self._route(message)
         if route is None:
@@ -323,8 +487,7 @@ class PengyplexityBot(discord.Client):
         )
         await self._answer(message, route, question)
 
-    async def _answer(self, message: discord.Message, route: Route, question: str) -> None:
-        # One question at a time per conversation: the API refuses a second
+    async def _answer(self, message: discord.Message, route: Route, question: str) -> None:        # One question at a time per conversation: the API refuses a second
         # turn in a busy thread, so later questions queue here instead. Several
         # Discord conversations can share one Pengyplexity thread — a channel
         # and the thread its long answer moved to, or a reply to an old
@@ -350,6 +513,8 @@ class PengyplexityBot(discord.Client):
                     self.api, self.conversations, route.key, question, surface,
                     max_upload_bytes=self.config.max_upload_bytes,
                     title=route.title,
+                    tools=self._search_tool(message),
+                    scope=self._memory_scope(message),
                 )
             except Exception:
                 log.exception("Failed to answer a question in %s", route.key)
@@ -359,6 +524,22 @@ class PengyplexityBot(discord.Client):
                 # failed, so the next turn must not replay it as context.
                 self.conversations.mark_seen(route.key, message.id)
                 await surface.close()
+
+    @staticmethod
+    def _memory_scope(message: discord.Message) -> str:
+        """The memory namespace a message's conversation belongs to.
+
+        One Pengyplexity account serves every Discord server, so the account
+        owner cannot keep servers apart — every guild gets its own namespace
+        (``guild:<id>``) and a DM gets the asker's (``dm:<user id>``). The web
+        UI uses the empty, account-wide scope, which no Discord conversation
+        can reach. See core/memory.py.
+        """
+        guild = getattr(message, "guild", None)
+        if guild is not None:
+            return f"guild:{guild.id}"
+        author_id = getattr(getattr(message, "author", None), "id", 0)
+        return f"dm:{author_id}"
 
     @contextlib.asynccontextmanager
     async def _holding(self, key: str):

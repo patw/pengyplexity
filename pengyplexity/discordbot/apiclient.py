@@ -1,7 +1,7 @@
 """Async client for the Pengyplexity JSON API, as the Discord bot uses it.
 
 Only the calls the bot needs: who am I, create a thread, ask a question
-(streamed), and download an artifact. Every failure — an HTTP
+(streamed), return a client tool's result, and download an artifact. Every failure — an HTTP
 error, an unreachable server — surfaces as :class:`ApiError` carrying the
 API's stable ``code``, so callers switch on codes rather than on exception
 types. The API itself is documented in API.md.
@@ -160,23 +160,41 @@ class PengyplexityClient:
     async def me(self) -> Dict[str, Any]:
         return await self._request("GET", "/me")
 
-    async def create_thread(self, title: Optional[str] = None) -> Dict[str, Any]:
-        return await self._request("POST", "/threads", {"title": title} if title else {})
+    async def create_thread(
+        self, title: Optional[str] = None, scope: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Create a thread, optionally in a memory *scope* (e.g. ``guild:…``)."""
+        body: Dict[str, Any] = {}
+        if title:
+            body["title"] = title
+        if scope:
+            body["scope"] = scope
+        return await self._request("POST", "/threads", body)
 
     async def ask(
-        self, thread_id: str, content: str
+        self,
+        thread_id: str,
+        content: str,
+        client_tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
         """Ask a question and yield the stream's ``(event, data)`` pairs, ending
         with the ``message`` event that carries the answer as saved.
+
+        *client_tools* are tools the caller runs itself: a call to one arrives
+        as a ``client_tool_call`` event, and the turn waits until
+        :meth:`tool_result` answers it.
 
         A refusal (409, 429, ...) raises :class:`ApiError` before anything is
         yielded; a failure during the turn arrives as an ``error`` event.
         """
         url = f"{self.api_root}/threads/{thread_id}/messages"
+        payload: Dict[str, Any] = {"content": content, "stream": True}
+        if client_tools:
+            payload["client_tools"] = client_tools
         try:
             async with self._http().post(
                 url,
-                json={"content": content, "stream": True},
+                json=payload,
                 headers={"Accept": "text/event-stream"},
                 timeout=self._stream_timeout,
             ) as resp:
@@ -200,6 +218,12 @@ class PengyplexityClient:
                         yield event
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise self._unreachable(e) from e
+
+    async def tool_result(self, thread_id: str, call_id: str, content: str) -> None:
+        """Answer a ``client_tool_call`` the turn in *thread_id* is waiting on."""
+        await self._request(
+            "POST", f"/threads/{thread_id}/tool_results/{call_id}", {"content": content}
+        )
 
     def artifact_url(self, url: str) -> str:
         """Resolve an artifact link from the API against the server, refusing

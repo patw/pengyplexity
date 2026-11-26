@@ -130,3 +130,75 @@ class TestSearch:
         results = lexical_store.search_hybrid("alice", "deadline")
         assert results
         assert results[0][0]["title"] == "Deadline"
+
+
+class TestScopes:
+    """One account can carry several memory namespaces (e.g. per Discord server).
+
+    The Discord bot is a single Pengyplexity user for every server it joins,
+    so ``owner`` alone cannot keep servers apart — ``scope`` does. The web app
+    is the empty scope.
+    """
+
+    def test_default_scope_is_account_wide(self, lexical_store):
+        assert lexical_store.create("alice", "T", "S")["scope"] == ""
+
+    def test_guild_memories_are_invisible_in_the_account_scope(self, lexical_store):
+        lexical_store.create("alice", "Random Forest roster", "RF members", scope="guild:1")
+        lexical_store.create("alice", "Web note", "account wide")
+
+        assert [d["title"] for d in lexical_store.list("alice")] == ["Web note"]
+        assert lexical_store.count("alice") == 1
+
+    def test_two_guilds_do_not_see_each_other(self, lexical_store):
+        lexical_store.create("alice", "Random Forest roster", "RF", scope="guild:1")
+        lexical_store.create("alice", "Joe's Garage tools", "JG", scope="guild:2")
+
+        assert [d["title"] for d in lexical_store.list("alice", scope="guild:1")] == [
+            "Random Forest roster"
+        ]
+        assert [d["title"] for d in lexical_store.list("alice", scope="guild:2")] == [
+            "Joe's Garage tools"
+        ]
+
+    def test_search_is_scope_bound(self, lexical_store):
+        lexical_store.create("alice", "Widget vendor", "acme widgets", scope="guild:1")
+
+        other = lexical_store.search("alice", "widgets", scope="guild:2", min_signal=0)
+        assert other.results == []
+        own = lexical_store.search("alice", "widgets", scope="guild:1", min_signal=0)
+        assert [hit.doc["title"] for hit in own.results] == ["Widget vendor"]
+
+    def test_get_update_delete_are_scope_bound(self, lexical_store):
+        doc = lexical_store.create("alice", "T", "S", scope="guild:1")
+        mid = doc["_id"]
+
+        assert lexical_store.get(mid, owner="alice", scope="guild:2") is None
+        assert lexical_store.update(mid, owner="alice", scope="guild:2", title="X") is None
+        assert lexical_store.delete(mid, owner="alice", scope="guild:2") is False
+
+        assert lexical_store.get(mid, owner="alice", scope="guild:1") is not None
+        assert lexical_store.update(
+            mid, owner="alice", scope="guild:1", title="Renamed"
+        )["title"] == "Renamed"
+        assert lexical_store.delete(mid, owner="alice", scope="guild:1") is True
+
+    def test_legacy_rows_without_a_scope_stay_account_wide(self, lexical_store):
+        from datetime import datetime, timezone
+
+        # A row written before scopes existed has no ``scope`` field.
+        lexical_store.col.insert(
+            {
+                "owner": "alice",
+                "title": "Old",
+                "summary": "no scope",
+                "tags": [],
+                "body": "",
+                "status": "active",
+                "created": datetime.now(timezone.utc),
+                "search_text": "no scope",
+            }
+        )
+
+        assert [d["title"] for d in lexical_store.list("alice")] == ["Old"]
+        assert lexical_store.list("alice", scope="guild:1") == []

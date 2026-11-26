@@ -41,6 +41,7 @@ from werkzeug.exceptions import HTTPException
 
 from .app import get_state
 from .core.cancel import TooManyTurns, TurnInProgress
+from .core.clienttools import InvalidClientTools, parse_client_tools
 from .core.memory import VALID_STATUSES
 from .core.streaming import StreamEvent, make_sse_response
 from .sandbox import confine
@@ -63,6 +64,11 @@ MAX_SUMMARY_CHARS = 2_000
 MAX_TAGS = 20
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
+
+# Characters allowed in a thread's memory scope (e.g. "guild:123456789").
+_SCOPE_CHARS = set(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-"
+)
 _INLINE_ARTIFACT_KINDS = {"chart", "image"}
 
 
@@ -322,6 +328,7 @@ def _thread_summary(thread: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": thread["_id"],
         "title": thread.get("title") or "",
+        "scope": thread.get("scope") or "",
         "created": _iso(thread.get("created")),
         "updated": _iso(thread.get("updated")),
         "message_count": len(thread.get("messages") or []),
@@ -448,11 +455,24 @@ def list_threads():
 @api_bp.post("/threads")
 def create_thread():
     """Create a thread. Unlike the web UI's /chat/new, an existing blank
-    thread is never reused: a program asking for a thread wants its own."""
+    thread is never reused: a program asking for a thread wants its own.
+
+    ``scope`` optionally names the memory namespace the thread belongs to
+    (letters, digits, ``_ . : -``, up to 64 chars). The Discord bot passes
+    ``guild:<id>`` so one server's memories never surface in another;
+    omitting it means the account-wide namespace the web UI uses.
+    """
     data = _json_body(required=False)
     title = _string_field(data, "title", max_chars=MAX_TITLE_CHARS)
+    scope = _string_field(data, "scope", max_chars=64) or ""
+    if scope and not set(scope) <= _SCOPE_CHARS:
+        raise ApiError(
+            400,
+            "invalid_request",
+            "'scope' may contain only letters, digits, '_', '.', ':' and '-'.",
+        )
     thread = get_state(current_app).store.create_thread(
-        _username(), title or DEFAULT_THREAD_TITLE
+        _username(), title or DEFAULT_THREAD_TITLE, scope=scope
     )
     return _thread_detail(thread), 201
 
@@ -496,6 +516,10 @@ def post_message(thread_id: str):
     returns the persisted answer as JSON. ``"stream": true`` (or
     ``Accept: text/event-stream``) streams the same events the browser gets,
     followed by a final ``message`` event carrying the persisted answer.
+
+    ``"client_tools"`` (streaming only) offers the model tools the caller runs
+    itself: a call arrives as a ``client_tool_call`` event, and the turn waits
+    for its result at ``/tool_results/<call_id>``. See core/clienttools.py.
     """
     state = get_state(current_app)
     user = g.api_user
@@ -505,6 +529,18 @@ def post_message(thread_id: str):
     content = _string_field(data, "content", required=True, max_chars=MAX_CONTENT_CHARS)
     wants_sse = "text/event-stream" in request.headers.get("Accept", "")
     stream = _bool_field(data, "stream", default=wants_sse)
+    client_tools = None
+    if data.get("client_tools") is not None:
+        if not stream:
+            # Nowhere to send the call: a non-streaming caller hears nothing
+            # until the turn is over.
+            raise ApiError(400, "invalid_request", "'client_tools' requires a streaming turn.")
+        from .core.toolexec import BUILTIN_TOOL_NAMES
+
+        try:
+            client_tools = parse_client_tools(data["client_tools"], BUILTIN_TOOL_NAMES)
+        except InvalidClientTools as e:
+            raise ApiError(400, "invalid_request", str(e)) from None
 
     limiter = state.api_rate_limiter
     if limiter is not None:
@@ -519,7 +555,8 @@ def post_message(thread_id: str):
     max_active = state.config.api_max_concurrent_turns
     try:
         turn = begin_turn(
-            state, user, thread_id, content, exclusive=True, max_active=max_active
+            state, user, thread_id, content, exclusive=True, max_active=max_active,
+            client_tools=client_tools,
         )
     except TurnInProgress:
         raise ApiError(
@@ -594,6 +631,27 @@ def _stream_turn(turn: Turn, artifact_links):
             yield StreamEvent("message", result).to_sse()
 
     return make_sse_response(stream_with_context(generate()))
+
+
+@api_bp.post("/threads/<thread_id>/tool_results/<call_id>")
+def post_tool_result(thread_id: str, call_id: str):
+    """Return a client tool's result to the turn waiting on it.
+
+    ``{"content": "..."}`` is what the model sees as the tool's output — an
+    error is reported the same way, as text. A call nobody is waiting on any
+    more (answered already, timed out, its turn stopped) is a 404.
+    """
+    _owned_thread(thread_id)
+    content = _string_field(
+        _json_body(), "content", required=True, max_chars=MAX_CONTENT_CHARS, allow_empty=True
+    )
+    pending = get_state(current_app).pending_calls
+    if not pending.resolve(_username(), thread_id, call_id, content):
+        raise ApiError(
+            404, "tool_call_not_found",
+            "No turn is waiting on that tool call (already answered, timed out, or stopped).",
+        )
+    return "", 204
 
 
 @api_bp.get("/threads/<thread_id>/artifacts/<artifact_id>")
@@ -684,7 +742,7 @@ def create_memory():
 
 @api_bp.get("/memories/<memory_id>")
 def get_memory(memory_id: str):
-    doc = _memory_service().get(memory_id, owner=_username())
+    doc = _memory_service().get(memory_id, owner=_username(), scope="")
     if doc is None:
         raise ApiError(404, "memory_not_found", "Memory not found.")
     return _memory_json(doc)
@@ -701,7 +759,7 @@ def update_memory(memory_id: str):
         "tags": _tags_field(data),
         "status": _status_field(data),
     }
-    doc = memory.update(memory_id, owner=_username(), editor=_username(), **fields)
+    doc = memory.update(memory_id, owner=_username(), editor=_username(), scope="", **fields)
     if doc is None:
         raise ApiError(404, "memory_not_found", "Memory not found.")
     return _memory_json(doc)
@@ -709,6 +767,6 @@ def update_memory(memory_id: str):
 
 @api_bp.delete("/memories/<memory_id>")
 def delete_memory(memory_id: str):
-    if not _memory_service().delete(memory_id, owner=_username()):
+    if not _memory_service().delete(memory_id, owner=_username(), scope=""):
         raise ApiError(404, "memory_not_found", "Memory not found.")
     return "", 204

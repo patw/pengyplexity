@@ -34,6 +34,18 @@ class Upload:
     data: bytes
 
 
+class ClientTools(Protocol):
+    """Tools the bot runs itself when the model calls them (see
+    :mod:`.history`)."""
+
+    @property
+    def schemas(self) -> List[Dict[str, Any]]:
+        """Their definitions, sent with the question."""
+
+    async def run(self, name: str, args: Dict[str, Any]) -> str:
+        """Run one call; the text returned is what the model sees."""
+
+
 class Surface(Protocol):
     """Where a question's progress and answer are shown."""
 
@@ -67,6 +79,8 @@ async def answer_question(
     *,
     max_upload_bytes: int,
     title: Optional[str] = None,
+    tools: Optional[ClientTools] = None,
+    scope: Optional[str] = None,
 ) -> Outcome:
     """Ask *question* in the thread mapped to *key* (creating one if needed)
     and deliver the answer. API refusals are delivered as a readable message
@@ -76,10 +90,20 @@ async def answer_question(
     text would make a poor title — a channel conversation prefixes the room's
     recent messages, and the server names an unnamed thread from the start of
     its first question.
+
+    *tools* are offered to the model alongside its own, and run here when it
+    calls them.
+
+    *scope* names the memory namespace the thread is created in. The bot
+    passes ``guild:<id>`` (or ``dm:<user id>``) so memories stay private to
+    the server/person that produced them; a conversation already linked to a
+    thread from another scope is restarted in this one.
     """
     try:
         try:
-            return await _ask(api, conversations, key, question, surface, max_upload_bytes, title)
+            return await _ask(
+                api, conversations, key, question, surface, max_upload_bytes, title, tools, scope
+            )
         except ApiError as e:
             if e.code != "thread_not_found":
                 raise
@@ -87,7 +111,9 @@ async def answer_question(
             # over rather than failing every message from now on.
             log.info("Thread for %s is gone; starting a new one.", key)
             conversations.forget(key)
-            return await _ask(api, conversations, key, question, surface, max_upload_bytes, title)
+            return await _ask(
+                api, conversations, key, question, surface, max_upload_bytes, title, tools, scope
+            )
     except ApiError as e:
         log.warning("API refused a question for %s: %s", key, e)
         ids = await surface.deliver(describe_api_error(e), [])
@@ -99,16 +125,34 @@ async def _thread_for(
     conversations: ConversationMap,
     key: str,
     title: Optional[str] = None,
+    scope: Optional[str] = None,
 ) -> str:
     thread_id = conversations.thread_for(key)
+    wanted = scope or ""
+    if thread_id is not None and conversations.scope_for(key) != wanted:
+        # The conversation is linked to a thread from another memory scope —
+        # a link made before scopes existed, or the bot answered here in a
+        # different server. Reading through it would mix the two servers'
+        # memories, so start a fresh thread in the right namespace and leave
+        # the old one (and its history) where it is.
+        log.info(
+            "Conversation %s moves to memory scope %r; starting a new thread.",
+            key,
+            wanted,
+        )
+        conversations.forget(key)
+        thread_id = None
     if thread_id is None:
-        thread_id = (await api.create_thread(title))["id"]
-        conversations.link(key, thread_id)
+        thread_id = (await api.create_thread(title, scope=scope))["id"]
+        conversations.link(key, thread_id, scope=wanted)
     return thread_id
 
 
-async def _ask(api, conversations, key, question, surface, max_upload_bytes, title=None) -> Outcome:
-    thread_id = await _thread_for(api, conversations, key, title)
+async def _ask(
+    api, conversations, key, question, surface, max_upload_bytes, title=None, tools=None,
+    scope=None,
+) -> Outcome:
+    thread_id = await _thread_for(api, conversations, key, title, scope)
     # Counted before the answer, not after: a turn the model failed halfway
     # through still left its question in the thread, and still has to be
     # replayed on the next one.
@@ -119,7 +163,8 @@ async def _ask(api, conversations, key, question, surface, max_upload_bytes, tit
     final: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
 
-    async for event, data in api.ask(thread_id, question):
+    schemas = tools.schemas if tools is not None else None
+    async for event, data in api.ask(thread_id, question, client_tools=schemas):
         if event == "title":
             await surface.rename(str(data.get("title") or ""))
         elif event == "activity":
@@ -130,6 +175,9 @@ async def _ask(api, conversations, key, question, surface, max_upload_bytes, tit
         elif event == "token":
             partial += str(data.get("content") or "")
             await surface.progress(label, partial)
+        elif event == "client_tool_call":
+            # The `activity` event just before it already moved the penguin on.
+            await _run_client_tool(api, thread_id, tools, data)
         elif event == "artifact":
             streamed_artifacts.append(data)
         elif event == "error":
@@ -147,8 +195,39 @@ async def _ask(api, conversations, key, question, surface, max_upload_bytes, tit
     uploads, notes = await _collect_uploads(api, artifacts, max_upload_bytes)
     ids = await surface.deliver(render_answer(message, error=error, notes=notes), uploads)
     for message_id in ids:
-        conversations.link(message_key(message_id), thread_id)
+        conversations.link(message_key(message_id), thread_id, scope=scope or "")
     return Outcome(thread_id, ids, stopped=bool(final and final.get("stopped")), error=error)
+
+
+async def _run_client_tool(
+    api: PengyplexityClient,
+    thread_id: str,
+    tools: Optional[ClientTools],
+    data: Dict[str, Any],
+) -> None:
+    """Run the call the turn is now waiting on, and send back what it found.
+
+    Whatever goes wrong becomes the tool's result rather than an exception:
+    the turn is blocked until it hears back, and an error the model can read
+    beats making it wait out the server's timeout.
+    """
+    call_id = str(data.get("call_id") or "")
+    name = str(data.get("name") or "")
+    if not call_id:
+        return
+    if tools is None:
+        result = f"Tool error: {name} is not available here."
+    else:
+        try:
+            result = await tools.run(name, data.get("arguments") or {})
+        except Exception as e:  # noqa: BLE001
+            log.exception("Client tool %s failed", name)
+            result = f"Tool error: {e}"
+    try:
+        await api.tool_result(thread_id, call_id, result)
+    except ApiError as e:
+        # Usually the server gave up waiting; the turn carries on without it.
+        log.warning("Could not return the result of %s: %s", name, e)
 
 
 async def _collect_uploads(

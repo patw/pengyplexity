@@ -256,6 +256,139 @@ class TestParseLeakedToolCalls:
         # silently eaten.
         assert cleaned == content
 
+    def test_per_parameter_dslm_leak(self):
+        # The shape that prompted this: one <parameter> per argument with a
+        # string="true" flag, wrapped in the backend's literal DSML special
+        # tokens (spaces included, as decoded). Before the fix this parsed as
+        # nothing and the whole block was shown to the user as tag soup.
+        content = (
+            "<| | DSLM | | calls>\n"
+            '<| | DSLM | | invoke name="make_chart">\n'
+            '<| | DSLM | | parameter name="filename" string="true">'
+            "how_fucked_diagram.png"
+            "</| | DSLM | | parameter>\n"
+            '<| | DSLM | | parameter name="script" string="true">\n'
+            "import matplotlib\n"
+            'matplotlib.use("Agg")\n'
+            "import matplotlib.pyplot as plt\n"
+            "</| | DSLM | | parameter>\n"
+            "</| | DSLM | | invoke>\n"
+            "</| | DSLM | | calls>"
+        )
+
+        cleaned, calls = _parse_leaked_tool_calls(content)
+
+        assert cleaned == ""
+        assert len(calls) == 1
+        assert calls[0].name == "make_chart"
+        assert calls[0].arguments["filename"] == "how_fucked_diagram.png"
+        assert calls[0].arguments["script"].startswith("import matplotlib")
+        assert 'matplotlib.use("Agg")' in calls[0].arguments["script"]
+
+    def test_per_parameter_non_string_values(self):
+        content = (
+            '<invoke name="web_search">'
+            '<parameter name="limit" string="false">5</parameter>'
+            '<parameter name="flags" string="false">{"fresh": true}</parameter>'
+            "</invoke>"
+        )
+        _cleaned, calls = _parse_leaked_tool_calls(content)
+        assert calls[0].arguments == {"limit": 5, "flags": {"fresh": True}}
+
+    def test_zero_argument_call_inside_a_wrapper(self):
+        # A real call can legitimately have no parameters (directory_tree).
+        # With the wrapper tag present, the empty block is a call, not prose.
+        content = (
+            "<| | DSLM | | calls>\n"
+            '<| | DSLM | | invoke name="directory_tree">\n'
+            "</| | DSLM | | invoke>\n"
+            "</| | DSLM | | calls>"
+        )
+        cleaned, calls = _parse_leaked_tool_calls(content)
+        assert cleaned == ""
+        assert calls == [ToolCall(id="leaked-0", name="directory_tree", arguments={})]
+
+    def test_bare_invoke_example_outside_a_wrapper_is_untouched(self):
+        # Without the wrapper, an empty <invoke> in prose stays prose.
+        content = 'For example: <invoke name="directory_tree"></invoke> shows a tree.'
+        cleaned, calls = _parse_leaked_tool_calls(content)
+        assert calls == []
+        assert cleaned == content
+
+
+class TestStreamLeakSuppression:
+    """A leaked block must never reach the token stream that the UI appends."""
+
+    @staticmethod
+    def _run(parts):
+        from types import SimpleNamespace
+
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=p, tool_calls=None))],
+                usage=None,
+            )
+            for p in parts
+        ]
+        client = OpenAIModelClient(base_url="http://x", model="y")
+        client._client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kwargs: iter(chunks))
+            )
+        )
+        stream = client.stream_chat([{"role": "user", "content": "hi"}])
+        shown = []
+        while True:
+            try:
+                shown.append(next(stream))
+            except StopIteration as stop:
+                return "".join(shown), stop.value
+
+    def test_leak_is_withheld_and_recovered(self):
+        leak = (
+            "<| | DSLM | | calls>\n"
+            '<| | DSLM | | invoke name="make_chart">\n'
+            '<| | DSLM | | parameter name="filename" string="true">chart.png'
+            "</| | DSLM | | parameter>\n"
+            '<| | DSLM | | parameter name="script" string="true">'
+            "import matplotlib.pyplot as plt"
+            "</| | DSLM | | parameter>\n"
+            "</| | DSLM | | invoke>\n"
+            "</| | DSLM | | calls>"
+        )
+        shown, response = self._run([leak[i : i + 9] for i in range(0, len(leak), 9)])
+
+        assert "DSML" not in shown
+        assert "invoke" not in shown
+        assert "parameter" not in shown
+        assert shown == ""
+        assert [tc.name for tc in response.tool_calls] == ["make_chart"]
+        assert response.tool_calls[0].arguments["filename"] == "chart.png"
+        assert response.content == shown
+
+    def test_prose_around_the_leak_still_streams(self):
+        lead = "Let me draw that.\n\n"
+        leak = (
+            '<invoke name="make_chart">'
+            '<parameter name="filename" string="true">c.png</parameter>'
+            "</invoke>"
+        )
+        shown, response = self._run([lead, leak, "\nDone."])
+
+        assert "invoke" not in shown
+        assert shown.startswith("Let me draw that.")
+        assert shown.endswith("Done.")
+        assert response.content == shown
+        assert [tc.name for tc in response.tool_calls] == ["make_chart"]
+
+    def test_ordinary_text_with_angle_brackets_is_untouched(self):
+        text = "3 < 4 and 10 > 5, so a < b."
+        shown, response = self._run([text])
+        assert shown == text
+        assert response.content == text
+        assert response.tool_calls == []
+
+
 
 # ---------------------------------------------------------------------------
 # Factory

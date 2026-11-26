@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import FrozenSet
+from typing import FrozenSet, Optional
 
 from ..config import _env_float, _env_int, _env_str, _home
 
@@ -33,6 +33,8 @@ DEFAULT_MAX_UPLOAD_MB = 10.0
 DEFAULT_HISTORY_LINES = 20
 # An in-channel answer longer than this many characters moves to a thread.
 DEFAULT_THREAD_OVER = 1000
+# Messages per channel the startup catch-up reads into the search index.
+DEFAULT_BACKFILL = 1000
 
 
 class ConfigError(ValueError):
@@ -77,6 +79,15 @@ class BotConfig:
     max_upload_mb: float = DEFAULT_MAX_UPLOAD_MB
     # Seconds between live edits of the progress message (Discord rate-limits edits).
     edit_interval: float = 1.5
+    # Keep a searchable index of the channels' messages and give the model
+    # the search_channel_history tool over it (see history.py).
+    search: bool = True
+    # The moofile store holding that index; None = beside state_path.
+    search_index_path: Optional[Path] = None
+    # Messages per channel read into the index on startup — the first run's
+    # history, and later what was posted while the bot was offline. 0 = only
+    # index what arrives while it is running.
+    backfill: int = DEFAULT_BACKFILL
 
     @property
     def max_upload_bytes(self) -> int:
@@ -131,6 +142,9 @@ def load_bot_config() -> BotConfig:
 
     data_dir = Path(_env_str("PENGYPLEXITY_DATA_DIR", str(_home() / ".pengyplexity")))
     state_path = Path(_env_str("PENGYPLEXITY_DISCORD_STATE", str(data_dir / "discord.bson")))
+    search_index_path = Path(
+        _env_str("PENGYPLEXITY_DISCORD_SEARCH_INDEX", str(data_dir / "discord-history.bson"))
+    )
 
     return BotConfig(
         discord_token=os.environ["DISCORD_BOT_TOKEN"].strip(),
@@ -149,4 +163,7 @@ def load_bot_config() -> BotConfig:
         send_images=_flag("PENGYPLEXITY_DISCORD_IMAGES", True),
         user_rate_limit=_env_int("PENGYPLEXITY_DISCORD_USER_RATE_LIMIT", DEFAULT_USER_RATE_LIMIT),
         max_upload_mb=_env_float("PENGYPLEXITY_DISCORD_MAX_UPLOAD_MB", DEFAULT_MAX_UPLOAD_MB),
+        search=_flag("PENGYPLEXITY_DISCORD_SEARCH", True),
+        search_index_path=search_index_path.expanduser(),
+        backfill=max(0, _env_int("PENGYPLEXITY_DISCORD_BACKFILL", DEFAULT_BACKFILL)),
     )

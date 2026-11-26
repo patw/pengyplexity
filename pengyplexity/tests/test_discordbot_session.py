@@ -118,11 +118,14 @@ def run(coro):
     return asyncio.run(coro)
 
 
-async def _ask(server, key, conversations, convo_key, question, surface, max_bytes=BIG, title=None):
+async def _ask(
+    server, key, conversations, convo_key, question, surface, max_bytes=BIG, title=None,
+    scope=None,
+):
     async with PengyplexityClient(server, key) as api:
         return await answer_question(
             api, conversations, convo_key, question, surface,
-            max_upload_bytes=max_bytes, title=title,
+            max_upload_bytes=max_bytes, title=title, scope=scope,
         )
 
 
@@ -492,3 +495,98 @@ def test_cli_check_reads_the_env_file(server, key, tmp_path, monkeypatch, capsys
     monkeypatch.setenv("PENGYPLEXITY_API_KEY", "pgy_" + "n" * 43)  # the environment wins
     assert main(["--env-file", str(env_file), "--check"]) == 1
     assert "API key" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Memory scopes (one Pengyplexity account, many Discord servers)
+# ---------------------------------------------------------------------------
+
+
+def test_a_conversation_is_created_in_its_memory_scope(
+    server, key, conversations, state
+):
+    convo = channel_key(101)
+    run(_ask(server, key, conversations, convo, "hi", _surface(), scope="guild:1"))
+
+    tid = conversations.thread_for(convo)
+    assert tid
+    assert state.store.get_thread(tid)["scope"] == "guild:1"
+    assert conversations.scope_for(convo) == "guild:1"
+
+
+def test_follow_ups_reuse_the_thread_in_the_same_scope(
+    server, key, conversations, state
+):
+    convo = channel_key(102)
+    run(_ask(server, key, conversations, convo, "first", _surface(), scope="guild:1"))
+    first = conversations.thread_for(convo)
+    run(_ask(server, key, conversations, convo, "second", _surface(), scope="guild:1"))
+
+    assert conversations.thread_for(convo) == first
+    assert state.store.thread_count() == 1
+
+
+def test_a_different_scope_never_reads_through_the_old_thread(
+    server, key, conversations, state
+):
+    # The reported bug: the bot answers in server A, then server B, and B's
+    # questions were answered in A's thread — reading A's memories. A scope
+    # mismatch must start a fresh thread.
+    convo = channel_key(103)
+    run(_ask(server, key, conversations, convo, "who is in Random Forest?",
+             _surface(), scope="guild:rf"))
+    old = conversations.thread_for(convo)
+
+    run(_ask(server, key, conversations, convo, "what tools does Joe's Garage have?",
+             _surface(), scope="guild:jg"))
+    new = conversations.thread_for(convo)
+
+    assert new and new != old
+    assert state.store.get_thread(old)["scope"] == "guild:rf"
+    assert state.store.get_thread(new)["scope"] == "guild:jg"
+    # The old thread keeps its own history; the new one starts empty.
+    assert len(state.store.get_thread(old)["messages"]) == 2
+    assert len(state.store.get_thread(new)["messages"]) == 2
+
+
+def test_a_link_made_before_scopes_existed_is_replaced(
+    server, key, conversations, state
+):
+    # Existing installs have thread links with no scope. The first question
+    # after the upgrade must not keep using that shared-memory thread.
+    convo = channel_key(104)
+    legacy = state.store.create_thread("discordbot", "old shared thread")["_id"]
+    conversations.link(convo, legacy)  # scope "" — the pre-upgrade shape
+
+    run(_ask(server, key, conversations, convo, "hello", _surface(), scope="guild:1"))
+
+    current = conversations.thread_for(convo)
+    assert current and current != legacy
+    assert state.store.get_thread(current)["scope"] == "guild:1"
+
+
+def test_reply_links_keep_the_scope(server, key, conversations, state):
+    convo = channel_key(105)
+    surface = _surface()
+    outcome = run(
+        _ask(server, key, conversations, convo, "hello", surface, scope="guild:1")
+    )
+
+    # The bot records each delivered message so replies continue the thread;
+    # those links must carry the scope too, or the next reply re-links.
+    assert outcome.message_ids
+    for message_id in outcome.message_ids:
+        assert conversations.scope_for(message_key(message_id)) == "guild:1"
+
+
+def test_memory_scope_is_per_guild_and_per_dm():
+    pytest.importorskip("discord")
+    from pengyplexity.discordbot.bot import PengyplexityBot
+
+    guild_message = SimpleNamespace(
+        guild=SimpleNamespace(id=42), author=SimpleNamespace(id=7)
+    )
+    assert PengyplexityBot._memory_scope(guild_message) == "guild:42"
+
+    dm = SimpleNamespace(guild=None, author=SimpleNamespace(id=7))
+    assert PengyplexityBot._memory_scope(dm) == "dm:7"

@@ -268,12 +268,21 @@ class MemoryStore:
         tags: Optional[Sequence[str]] = None,
         body: str = "",
         status: str = "active",
+        scope: str = "",
     ) -> Dict[str, Any]:
-        """Insert a new memory and return the stored document (with ``_id``)."""
+        """Insert a new memory and return the stored document (with ``_id``).
+
+        *scope* is the tenant boundary inside one user account. The web app
+        uses ``""`` (the user's own, account-wide memories); the Discord bot
+        passes ``guild:<id>`` so one server's memories never surface in
+        another — the bot's API key is a single Pengyplexity user, so owner
+        alone cannot separate servers.
+        """
         if status not in VALID_STATUSES:
             status = "active"
         doc = {
             "owner": owner,
+            "scope": scope or "",
             "title": title,
             "summary": summary,
             "tags": _clean_tags(tags),
@@ -286,13 +295,21 @@ class MemoryStore:
         }
         return strip_internal(self.col.insert(doc))
 
-    def get(self, memory_id: str, owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Return a memory by id, or None. If *owner* is given, also checks
-        ownership (returns None rather than someone else's memory)."""
+    def get(
+        self, memory_id: str, owner: Optional[str] = None, scope: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return a memory by id, or None.
+
+        *owner* checks ownership when given. *scope* checks the tenant
+        namespace when given (``""`` means the account-wide namespace, so the
+        web UI cannot reach a Discord guild's memories by id).
+        """
         doc = self.col.find_one({"_id": memory_id})
         if doc is None:
             return None
         if owner is not None and doc.get("owner") != owner:
+            return None
+        if scope is not None and (doc.get("scope") or "") != scope:
             return None
         return strip_internal(doc)
 
@@ -301,9 +318,10 @@ class MemoryStore:
         owner: str,
         statuses: Optional[Sequence[str]] = None,
         tags: Optional[Sequence[str]] = None,
+        scope: str = "",
     ) -> List[Dict[str, Any]]:
-        """List an owner's memories, newest first."""
-        filt = self._filter(owner, statuses, tags)
+        """List an owner's memories in *scope*, newest first."""
+        filt = self._filter(owner, statuses, tags, scope)
         docs = self.col.find(filt).sort("created", descending=True).to_list()
         return [strip_internal(d) for d in docs]
 
@@ -312,6 +330,7 @@ class MemoryStore:
         memory_id: str,
         owner: str,
         editor: str = "user",
+        scope: str = "",
         **fields: Any,
     ) -> Optional[Dict[str, Any]]:
         """Edit a memory the caller owns. Only recognized, changed fields in
@@ -321,7 +340,11 @@ class MemoryStore:
         Returns the updated document, or None if not found/not owned.
         """
         doc = self.col.find_one({"_id": memory_id})
-        if doc is None or doc.get("owner") != owner:
+        if (
+            doc is None
+            or doc.get("owner") != owner
+            or (doc.get("scope") or "") != scope
+        ):
             return None
 
         set_fields: Dict[str, Any] = {}
@@ -362,10 +385,14 @@ class MemoryStore:
         self.col.update_one({"_id": memory_id}, set=set_fields)
         return self.get(memory_id, owner=owner)
 
-    def delete(self, memory_id: str, owner: str) -> bool:
-        """Hard-delete a memory the caller owns. Returns True if deleted."""
+    def delete(self, memory_id: str, owner: str, scope: str = "") -> bool:
+        """Hard-delete a memory the caller owns in *scope*."""
         doc = self.col.find_one({"_id": memory_id})
-        if doc is None or doc.get("owner") != owner:
+        if (
+            doc is None
+            or doc.get("owner") != owner
+            or (doc.get("scope") or "") != scope
+        ):
             return False
         return self.col.delete_one({"_id": memory_id})
 
@@ -379,10 +406,11 @@ class MemoryStore:
         query: str,
         limit: int = 10,
         statuses: Optional[Sequence[str]] = None,
+        scope: str = "",
         with_scores: bool = False,
     ) -> List[Tuple]:
         """BM25 search across title/summary/tags/body, title-boosted, deduped."""
-        pre = self._filter(owner, statuses)
+        pre = self._filter(owner, statuses, scope=scope)
         best: Dict[str, Tuple[Dict[str, Any], float]] = {}
         for field in ("title", "summary", "tags", "body"):
             try:
@@ -409,12 +437,13 @@ class MemoryStore:
         query: str,
         limit: int = 10,
         statuses: Optional[Sequence[str]] = None,
+        scope: str = "",
         with_scores: bool = False,
     ) -> List[Tuple]:
         """Semantic (cosine) search on ``search_text`` (summary+body)."""
         if not self.enable_semantic:
             return []
-        pre = self._filter(owner, statuses)
+        pre = self._filter(owner, statuses, scope=scope)
         results = self.col.find(pre).semantic("search_text", query, limit=limit).to_list()
         if with_scores:
             return [
@@ -429,6 +458,7 @@ class MemoryStore:
         query: str,
         limit: int = 10,
         statuses: Optional[Sequence[str]] = None,
+        scope: str = "",
         with_scores: bool = False,
     ) -> List[Tuple]:
         """BM25 + semantic search fused via Reciprocal Rank Fusion.
@@ -442,10 +472,10 @@ class MemoryStore:
         """
         if not self.enable_semantic:
             return self.search_lexical(
-                owner, query, limit=limit, statuses=statuses, with_scores=with_scores
+                owner, query, limit=limit, statuses=statuses, scope=scope, with_scores=with_scores
             )
 
-        pre = self._filter(owner, statuses)
+        pre = self._filter(owner, statuses, scope=scope)
         semantic_results = (
             self.col.find(pre).semantic("search_text", query, limit=limit * 3).to_list()
         )
@@ -504,6 +534,7 @@ class MemoryStore:
         query: str,
         limit: int = 10,
         statuses: Optional[Sequence[str]] = None,
+        scope: str = "",
         min_signal: Optional[float] = None,
     ) -> MemorySearchResults:
         """Search *owner*'s memories and return only the ones that clear the floor.
@@ -525,7 +556,7 @@ class MemoryStore:
         """
         floor = self.signal_floor if min_signal is None else float(min_signal)
         scored_rows = self.search_hybrid(
-            owner, query, limit=limit, statuses=statuses, with_scores=True
+            owner, query, limit=limit, statuses=statuses, scope=scope, with_scores=True
         )
 
         # A BM25 score means nothing on its own, so express it as a fraction
@@ -562,7 +593,7 @@ class MemoryStore:
         confident = any(
             h.signal_kind == "cosine" and h.signal >= self.signal_confident for h in kept
         )
-        corpus = self.count(owner, statuses=statuses)
+        corpus = self.count(owner, statuses=statuses, scope=scope)
 
         advisory = ""
         if not kept:
@@ -593,10 +624,12 @@ class MemoryStore:
             advisory=advisory,
         )
 
-    def count(self, owner: str, statuses: Optional[Sequence[str]] = None) -> int:
-        """How many memories *owner* has (optionally limited to *statuses*)."""
+    def count(
+        self, owner: str, statuses: Optional[Sequence[str]] = None, scope: str = ""
+    ) -> int:
+        """How many memories *owner* has in *scope* (optionally by status)."""
         try:
-            return len(self.col.find(self._filter(owner, statuses)).to_list())
+            return len(self.col.find(self._filter(owner, statuses, scope=scope)).to_list())
         except Exception:  # noqa: BLE001
             return 0
 
@@ -609,8 +642,15 @@ class MemoryStore:
         owner: str,
         statuses: Optional[Sequence[str]] = None,
         tags: Optional[Sequence[str]] = None,
+        scope: str = "",
     ) -> Dict[str, Any]:
         filt: Dict[str, Any] = {"owner": owner}
+        if scope:
+            filt["scope"] = scope
+        else:
+            # Account-wide scope. Rows written before scopes existed have no
+            # ``scope`` field, so they belong here rather than disappearing.
+            filt["$or"] = [{"scope": ""}, {"scope": {"$exists": False}}]
         if statuses:
             filt["status"] = {"$in": list(statuses)}
         if tags:

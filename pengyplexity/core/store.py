@@ -143,8 +143,14 @@ class Store:
         self,
         owner: str,
         title: str = "New Thread",
+        scope: str = "",
     ) -> Dict[str, Any]:
-        """Create a new thread with an empty messages list."""
+        """Create a new thread with an empty messages list.
+
+        *scope* is the memory namespace this thread's agent reads and writes
+        (empty for the web app, ``guild:<id>`` for a Discord server) — see
+        ``core/memory.py``.
+        """
         now = _utcnow()
         doc = {
             "owner": owner,
@@ -153,6 +159,8 @@ class Store:
             "updated": now,
             "messages": [],
         }
+        if scope:
+            doc["scope"] = scope
         inserted = self._threads.insert(doc)
         return inserted
 
@@ -173,8 +181,13 @@ class Store:
         content: str,
         msg_type: str = "text",
         sources: Optional[List[Dict[str, str]]] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Append a message to a thread and update the thread's ``updated`` timestamp.
+
+        *attachments* records files the user attached to the question (see
+        ``core/attachments.py``): their stored name, workspace path, kind and
+        size, so the chat can render them again after a reload.
 
         Returns the updated thread doc, or None if the thread doesn't exist.
         """
@@ -189,6 +202,10 @@ class Store:
             "sources": sources or [],
             "created": now,
         }
+        if attachments:
+            message["attachments"] = [
+                a.to_dict() if hasattr(a, "to_dict") else dict(a) for a in attachments
+            ]
         messages = thread.get("messages", [])
         messages.append(message)
         self._threads.replace_one(

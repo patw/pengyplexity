@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Attach files to a question (web composer).** A paperclip to the left of
+  the Ask box accepts images, text and Markdown files (up to 8 files, 15 MB
+  each). They are saved into the thread's confined workspace under
+  `uploads/`, so the agent's own `read_image` / `read_file` / `edit_image`
+  can use them by path: upload an image, ask for an edit, and `edit_image`
+  can take `uploads/<name>` directly. Images are also encoded and attached
+  to the model's user message as vision input; text-ish files are inlined
+  (8,000 characters per file, 24,000 per turn) with a pointer to `read_file`
+  for the rest. Pasted images attach too. Image attachments render inline in
+  the chat (a preview that opens the full file, served from
+  `/chat/<thread_id>/uploads/<name>` — ownership plus the thread's own
+  attachment list are checked before anything is read). The stored message
+  keeps the file list, so the chips survive a reload. Files over 15 MB are
+  refused in the composer with an inline warning before any request, and a
+  server 413 is shown as a readable line rather than an HTML error page.
+
+- **The Discord bot can search channel history.** The recent messages sent
+  with a question only reach back to the bot's last answer, so "what did Sam
+  say about the deploy last week?" had nothing to go on. The bot now keeps a
+  moofile BM25 index of the messages in the channels it serves
+  (`discord-history.bson`), kept current from new, edited and deleted
+  messages and caught up on startup (`PENGYPLEXITY_DISCORD_BACKFILL`, 1,000
+  per channel). The agent gets a `search_channel_history` tool over it, with
+  word, person and date filters, which returns links to the messages it
+  finds. A search only covers channels the person asking can read. DMs,
+  private threads and the bot's own answers are never indexed.
+  `PENGYPLEXITY_DISCORD_SEARCH=0` turns the index and the tool off.
+
+- **Client tools in the API.** A streaming turn can offer the model tools the
+  *client* runs (`client_tools` on `POST …/messages`). A call arrives as a
+  `client_tool_call` event, and the turn waits for the result at
+  `POST …/tool_results/<call_id>`, up to `PENGYPLEXITY_CLIENT_TOOL_TIMEOUT`
+  (60s). This is how the Discord bot's history search runs without the
+  server ever holding a Discord token.
+
 - **Long Discord answers move into a thread.** A research answer several
   messages long buried whatever the channel was talking about. Now, once an
   answer passes `PENGYPLEXITY_DISCORD_THREAD_OVER` characters (1,000), the
@@ -96,8 +131,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is already answering returns `409` instead of silently cancelling the
   running turn. Every refusal happens before anything is written.
 
+### Security
+
+- **Discord server memories are now isolated.** The bot serves every server
+  from one Pengyplexity account, so `owner` alone put all servers in one
+  memory pool — a memory saved in one server could surface in another.
+  Threads now carry a memory `scope` (`guild:<id>`, or `dm:<user id>` in a
+  DM), the memory tools read and write only the thread's scope, and a
+  conversation linked to a thread from a different scope is restarted instead
+  of reused. The web UI keeps the empty, account-wide scope, which no Discord
+  conversation can reach. Rows written before scopes existed stay in the
+  account-wide scope and are no longer visible to the bot.
+
 ### Changed
 
+- **Leaked tool calls are recovered in both shapes, and never streamed.**
+  A backend whose tool-call chat template is not wired up leaks the call as
+  text instead of the structured field — most often one `<parameter>` per
+  argument (`name="script" string="true">…`) rather than a single
+  `arguments` JSON blob. That shape parsed as nothing and reached the user as
+  raw `<| | DSLM | | invoke …>` tag soup, with no tool ever run. Both shapes
+  are now parsed (comments, dedenting indented scripts, non-string values
+  decoded as JSON/Python literals), and the live token stream holds back a
+  block from its first tool-tag to the end of the round-trip — so the raw
+  markup never appears in the UI, the persisted answer, or the thread
+  history.
 - The chat turn lifecycle moved from `web.py` into `turns.py`, and the browser
   and the API now share it, so the two cannot drift apart.
 - A streamed turn that fails before producing any text no longer saves an

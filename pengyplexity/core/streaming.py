@@ -48,7 +48,7 @@ class StreamEvent:
     ----------
     event:
         The event type: "token", "activity", "tool_call", "tool_result",
-        "done", "error".
+        "client_tool_call", "done", "error".
     data:
         The payload dict (serialized to JSON in the `data:` line).
     """
@@ -159,8 +159,13 @@ def agent_events(
     agent,
     user_message: str,
     history: Optional[List[Dict[str, Any]]] = None,
+    images: Optional[List[Any]] = None,
 ) -> Generator[StreamEvent, None, None]:
     """Run the agent and yield :class:`StreamEvent` objects.
+
+    *images* are pre-encoded pictures attached to the user's question (see
+    ``core/attachments.py``); they ride on the first user message rather
+    than arriving later as a tool result.
 
     If the agent exposes a streaming answer path (``run_stream``), the
     generator emits an ``activity`` event, then ``token`` events as the model
@@ -179,12 +184,17 @@ def agent_events(
         # Prefer the streaming path so tokens reach the client live.
         if hasattr(agent, "run_stream"):
             collected: List[str] = []
-            for ev in agent.run_stream(user_message, history=history):
-                if getattr(ev, "kind", None) == "activity":
+            for ev in agent.run_stream(
+                user_message, history=history, **({"images": images} if images else {})
+            ):
+                kind = getattr(ev, "kind", None)
+                if kind == "activity":
                     yield StreamEvent("activity", {
                         "type": "tool",
                         "label": ev.data.get("label", "Working…"),
                     })
+                elif kind == "client_tool_call":
+                    yield StreamEvent("client_tool_call", dict(ev.data))
                 else:
                     content = ev.data.get("content") if isinstance(ev.data, dict) else ev
                     if isinstance(content, str):
@@ -192,7 +202,9 @@ def agent_events(
                         yield StreamEvent("token", {"content": content})
             answer = "".join(collected)
         else:
-            result = agent.run(user_message, history=history)
+            result = agent.run(
+                user_message, history=history, **({"images": images} if images else {})
+            )
             answer = result.answer
             sources = result.sources
             if answer:

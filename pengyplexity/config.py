@@ -111,6 +111,8 @@ class Config:
     api_rate_limit: int = 30
     # Threads one user may have answering at once over the API; 0 = no limit.
     api_max_concurrent_turns: int = 4
+    # Seconds a turn waits for an API client to return a client tool's result.
+    client_tool_timeout: float = 60.0
 
     # --- Sandboxed execution ---------------------------------------------
     # Wall-clock timeout (seconds) for a single run_python / run_bash.
@@ -169,6 +171,7 @@ class Config:
             "PENGYPLEXITY_USER_AGENT": self.user_agent,
             "PENGYPLEXITY_API_RATE_LIMIT": self.api_rate_limit,
             "PENGYPLEXITY_API_MAX_CONCURRENT_TURNS": self.api_max_concurrent_turns,
+            "PENGYPLEXITY_CLIENT_TOOL_TIMEOUT": self.client_tool_timeout,
             "PENGYPLEXITY_EXEC_TIMEOUT": self.exec_timeout,
             "PENGYPLEXITY_EXEC_MEM_BYTES": self.exec_mem_bytes,
             "PENGYPLEXITY_EXEC_CPU_SECONDS": self.exec_cpu_seconds,
@@ -204,6 +207,7 @@ def load_config() -> Config:
         debug=_env_str("PENGYPLEXITY_DEBUG", "0") in {"1", "true", "True"},
         api_rate_limit=_env_int("PENGYPLEXITY_API_RATE_LIMIT", 30),
         api_max_concurrent_turns=_env_int("PENGYPLEXITY_API_MAX_CONCURRENT_TURNS", 4),
+        client_tool_timeout=_env_float("PENGYPLEXITY_CLIENT_TOOL_TIMEOUT", 60.0),
         exec_timeout=_env_int("PENGYPLEXITY_EXEC_TIMEOUT", 30),
         exec_mem_bytes=_env_int("PENGYPLEXITY_EXEC_MEM_BYTES", 512 * 1024 * 1024),
         exec_cpu_seconds=_env_int("PENGYPLEXITY_EXEC_CPU_SECONDS", 30),

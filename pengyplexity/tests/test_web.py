@@ -13,6 +13,7 @@ moofile store, and no network is touched.
 
 from __future__ import annotations
 
+import io
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,8 +50,8 @@ class FakeAgent:
         self.sources = sources or []
         self.calls: list[dict] = []
 
-    def run(self, user_message: str, history=None) -> AgentResult:
-        self.calls.append({"message": user_message, "history": history})
+    def run(self, user_message: str, history=None, **kwargs) -> AgentResult:
+        self.calls.append({"message": user_message, "history": history, **kwargs})
         return AgentResult(
             answer=self.answer,
             sources=self.sources,
@@ -1303,3 +1304,215 @@ class TestStopTurn:
         resp.get_data()
 
         assert state.cancels.active("admin", thread["_id"]) is None
+
+
+class TestAttachments:
+    """The composer's paperclip: files ride along with the question."""
+
+    @staticmethod
+    def _new_thread(app):
+        state = get_state(app)
+        return state.store.create_thread("admin", "Attachments"), state
+
+    def test_ask_with_markdown_attachment(self, logged_in_client, app_with_agent, cfg):
+        thread, state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        resp = logged_in_client.post(
+            f"/chat/{tid}/ask",
+            data={
+                "question": "Summarise this file",
+                "files": (io.BytesIO(b"# Plant\nwater daily"), "notes.md"),
+            },
+            content_type="multipart/form-data",
+        )
+        assert resp.status_code == 200
+
+        stored = state.store.get_thread(tid)
+        user_msg = stored["messages"][0]
+        assert user_msg["content"] == "Summarise this file"
+        assert [a["filename"] for a in user_msg["attachments"]] == ["notes.md"]
+        assert user_msg["attachments"][0]["kind"] == "text"
+
+        # Saved inside the confined workspace...
+        from pengyplexity.sandbox import confine
+
+        workspace = confine.workspace("admin", tid, base=cfg.workspace_root())
+        assert (workspace / "uploads" / "notes.md").read_text() == "# Plant\nwater daily"
+
+        # ...and inlined for the agent only; the stored question is unchanged.
+        call = state.agent.calls[-1]
+        assert call["message"].startswith("Summarise this file")
+        assert "water daily" in call["message"]
+
+    def test_ask_stream_with_attachment(self, logged_in_client, app_with_agent):
+        thread, state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        resp = logged_in_client.post(
+            f"/chat/{tid}/ask?stream=1",
+            data={
+                "question": "what is this?",
+                "files": (io.BytesIO(b"just text"), "a.txt"),
+            },
+            headers={"Accept": "text/event-stream"},
+            content_type="multipart/form-data",
+        )
+        assert resp.content_type.startswith("text/event-stream")
+        resp.get_data()
+
+        user_msg = state.store.get_thread(tid)["messages"][0]
+        assert [a["filename"] for a in user_msg["attachments"]] == ["a.txt"]
+
+    def test_image_attachment_reaches_the_agent_as_vision_input(
+        self, logged_in_client, app_with_agent
+    ):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (10, 120, 200)).save(buf, format="PNG")
+        thread, state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        resp = logged_in_client.post(
+            f"/chat/{tid}/ask",
+            data={"question": "edit this into a sketch", "files": (io.BytesIO(buf.getvalue()), "pic.png")},
+            content_type="multipart/form-data",
+        )
+        assert resp.status_code == 200
+
+        call = state.agent.calls[-1]
+        assert len(call["images"]) == 1
+        assert "pic.png" in call["message"]
+
+    def test_chat_page_has_a_paperclip_next_to_the_question(self, logged_in_client):
+        resp = logged_in_client.get("/chat/new", follow_redirects=True)
+        assert resp.status_code == 200
+        html = resp.data.decode()
+        assert 'id="attach-input"' in html
+        assert 'class="btn btn-attach"' in html
+        # Inside the ask form, before the textarea (the paperclip sits left).
+        form = html.index('id="ask-form"')
+        assert form < html.index('id="attach-input"') < html.index('id="ask-input"')
+
+    def test_oversized_attachment_is_refused(
+        self, logged_in_client, app_with_agent, monkeypatch
+    ):
+        monkeypatch.setattr("pengyplexity.core.attachments.MAX_FILE_MB", 0.001)
+        thread, state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        resp = logged_in_client.post(
+            f"/chat/{tid}/ask",
+            data={"question": "x", "files": (io.BytesIO(b"x" * 2048), "big.txt")},
+            content_type="multipart/form-data",
+        )
+        assert resp.status_code == 400
+        assert b"larger than" in resp.data
+        # Nothing was written and no turn ran.
+        assert state.store.get_thread(tid)["messages"] == []
+
+    def test_image_attachment_renders_inline(self, logged_in_client, app_with_agent):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (10, 120, 200)).save(buf, format="PNG")
+        thread, _state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        resp = logged_in_client.post(
+            f"/chat/{tid}/ask",
+            data={
+                "question": "what is this?",
+                "files": (io.BytesIO(buf.getvalue()), "pic.png"),
+            },
+            content_type="multipart/form-data",
+        )
+        html = resp.data.decode()
+        assert 'class="message-images"' in html
+        assert f"/chat/{tid}/uploads/pic.png" in html
+
+    def test_upload_route_serves_the_attached_image(
+        self, logged_in_client, app_with_agent
+    ):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (200, 30, 30)).save(buf, format="PNG")
+        png = buf.getvalue()
+        thread, _state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+
+        logged_in_client.post(
+            f"/chat/{tid}/ask",
+            data={"question": "look", "files": (io.BytesIO(png), "pic.png")},
+            content_type="multipart/form-data",
+        )
+
+        resp = logged_in_client.get(f"/chat/{tid}/uploads/pic.png")
+        assert resp.status_code == 200
+        assert resp.mimetype == "image/png"
+        assert resp.data == png
+
+    def test_upload_route_hides_unrecorded_files(
+        self, logged_in_client, app_with_agent, cfg
+    ):
+        from pengyplexity.sandbox import confine
+
+        thread, _state = self._new_thread(app_with_agent)
+        tid = thread["_id"]
+        # A file exists in the workspace but no message references it.
+        workspace = confine.workspace("admin", tid, base=cfg.workspace_root())
+        (workspace / "uploads").mkdir(parents=True, exist_ok=True)
+        (workspace / "uploads" / "secret.txt").write_text("nope")
+
+        resp = logged_in_client.get(f"/chat/{tid}/uploads/secret.txt")
+        assert resp.status_code == 404
+        assert b"nope" not in resp.data
+
+    def test_upload_route_rejects_other_users(self, logged_in_client, app_with_agent):
+        from pengyplexity.core.auth import create_admin
+
+        state = get_state(app_with_agent)
+        create_admin(state.store, "bob2", "bob-pass")
+        bob_thread = state.store.create_thread("bob2", "Bob's thread")
+
+        resp = logged_in_client.get(f"/chat/{bob_thread['_id']}/uploads/x.png")
+        assert resp.status_code == 404
+
+
+class TestThreadMemoryScope:
+    def test_thread_scope_reaches_the_tool_context(self, app_with_agent):
+        from pengyplexity.core.toolexec import ToolContext
+        from pengyplexity.turns import prime_tool_context
+
+        state = get_state(app_with_agent)
+        thread = state.store.create_thread("admin", "scoped", scope="guild:42")
+
+        class _Executor:
+            context = ToolContext()
+
+        class _Agent:
+            tool_executor = _Executor()
+
+        prime_tool_context(_Agent(), thread["_id"], state)
+
+        assert _Executor.context.scope == "guild:42"
+        assert _Executor.context.owner == "admin"
+
+    def test_a_web_thread_has_the_account_wide_scope(self, app_with_agent):
+        from pengyplexity.core.toolexec import ToolContext
+        from pengyplexity.turns import prime_tool_context
+
+        state = get_state(app_with_agent)
+        thread = state.store.create_thread("admin", "web")
+
+        class _Executor:
+            context = ToolContext(scope="stale")
+
+        class _Agent:
+            tool_executor = _Executor()
+
+        prime_tool_context(_Agent(), thread["_id"], state)
+
+        assert _Executor.context.scope == ""

@@ -145,19 +145,21 @@ class AgentResult:
 class AgentStreamEvent:
     """A single event yielded by :meth:`Agent.run_stream`.
 
-    ``kind`` is either ``"token"`` (a content chunk of the final answer) or
+    ``kind`` is ``"token"`` (a content chunk of the final answer),
     ``"activity"`` (a generic, user-facing label describing what the agent is
-    doing — e.g. "Searching the web…"). The activity payload carries the label
-    (and the underlying tool name) so the app can surface friendly progress
-    without exposing raw tool internals.
+    doing — e.g. "Searching the web…"), or ``"client_tool_call"`` (a call to a
+    tool the API client runs itself — see core/clienttools.py). The activity
+    payload carries the label (and the underlying tool name) so the app can
+    surface friendly progress without exposing raw tool internals.
 
     Attributes
     ----------
     kind:
-        ``"token"`` or ``"activity"``.
+        ``"token"``, ``"activity"`` or ``"client_tool_call"``.
     data:
         For tokens: ``{"content": str}``. For activity: ``{"label": str,
-        "tool": str}``.
+        "tool": str}``. For a client tool call: ``{"call_id": str, "name":
+        str, "arguments": dict}``.
     """
 
     kind: str
@@ -227,6 +229,10 @@ class Agent:
         # turn unwinds through ordinary control flow and the text produced so
         # far is kept rather than lost mid-write.
         self.cancel = cancel
+        # This turn's API-client tools (a ClientToolSession), set per request
+        # by turns.begin_turn. Only the streaming path can run them: the call
+        # has to reach the client as an event before the turn waits on it.
+        self.client_tools = None
 
     @property
     def _effective_system_prompt(self) -> str:
@@ -237,7 +243,12 @@ class Agent:
             return self.system_prompt
         return SYSTEM_PROMPT.format(max_iterations=self.max_iterations)
 
-    def run(self, user_message: str, history: Optional[List[Dict[str, Any]]] = None) -> AgentResult:
+    def run(
+        self,
+        user_message: str,
+        history: Optional[List[Dict[str, Any]]] = None,
+        images: Optional[List[Any]] = None,
+    ) -> AgentResult:
         """Run one agent turn.
 
         Parameters
@@ -258,7 +269,7 @@ class Agent:
         ]
         if history:
             messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+        messages.append({"role": "user", "content": _user_content(user_message, images)})
 
         sources: List[Dict[str, str]] = []
         self._last_sources = sources
@@ -333,6 +344,7 @@ class Agent:
         self,
         user_message: str,
         history: Optional[List[Dict[str, Any]]] = None,
+        images: Optional[List[Any]] = None,
     ) -> Iterator[AgentStreamEvent]:
         """Run the agent and yield :class:`AgentStreamEvent` items live.
 
@@ -360,7 +372,7 @@ class Agent:
         ]
         if history:
             messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+        messages.append({"role": "user", "content": _user_content(user_message, images)})
 
         sources: List[Dict[str, str]] = []
         self._last_sources = sources
@@ -376,7 +388,8 @@ class Agent:
             # it has instead of firing off one more tool call that would
             # just get cut off.
             is_last_iteration = i == self.max_iterations - 1
-            call_tools = None if is_last_iteration else (self.tools if self.tools else None)
+            offered = [*self.tools, *(self.client_tools.schemas if self.client_tools else [])]
+            call_tools = None if is_last_iteration else (offered or None)
 
             if self._cancelled:
                 self._last_sources = sources
@@ -412,6 +425,10 @@ class Agent:
                 # return value — treat what it streamed as the whole answer.
                 response = ChatResponse(content="".join(streamed))
 
+            # Kept for the persistence layer: an empty answer needs to say *why* it was
+            # empty ("length" tells you the budget ran out; "stop" points at the model).
+            self._last_finish_reason = getattr(response, "finish_reason", None)
+
             if not response.has_tool_calls:
                 self._last_sources = sources
                 return
@@ -433,7 +450,18 @@ class Agent:
                 if self._cancelled:
                     self._last_sources = sources
                     return
-                result_str = self._execute_tool(tc)
+                if self.client_tools is not None and self.client_tools.handles(tc.name):
+                    # Opened before the event goes out, so a client that
+                    # answers instantly never finds the call missing.
+                    call_id = self.client_tools.open()
+                    yield AgentStreamEvent("client_tool_call", {
+                        "call_id": call_id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    })
+                    result_str = self.client_tools.wait(call_id)
+                else:
+                    result_str = self._execute_tool(tc)
                 self._extract_sources(tc, result_str, sources)
                 messages.append({
                     "role": "tool",
@@ -524,6 +552,23 @@ def _chunk_text(text: str):
             # of the previous chunk to this one with no space between them.
             out.append((" " if out else "") + w)
     return iter(out)
+
+
+def _user_content(
+    user_message: str, images: Optional[List[Any]] = None
+) -> "str | List[Dict[str, Any]]":
+    """The user message content, with attached images as ``image_url`` parts.
+
+    A plain string is kept as-is (the common case, and what every backend
+    accepts). Only a turn with attached pictures switches to the multimodal
+    list form.
+    """
+    if not images:
+        return user_message
+    parts: List[Dict[str, Any]] = [{"type": "text", "text": user_message}]
+    for image in images:
+        parts.extend(image.to_parts())
+    return parts
 
 
 def _assistant_tool_call_message(response: ChatResponse) -> Dict[str, Any]:

@@ -17,6 +17,7 @@ from flask import Flask, render_template  # noqa: F401  (re-exported for conveni
 
 from .config import Config, load_config
 from .core.cancel import CancelRegistry
+from .core.clienttools import PendingCalls
 
 
 @dataclass
@@ -48,6 +49,9 @@ class AppState:
     # separate request on a separate thread — can interrupt it. See
     # core/cancel.py.
     cancels: CancelRegistry = field(default_factory=CancelRegistry)
+    # Client tool calls a turn is waiting on, so the API request carrying the
+    # result can find it. See core/clienttools.py.
+    pending_calls: PendingCalls = field(default_factory=PendingCalls)
     # Personal API keys for /api/v1 (core/apikeys.py) and the per-user turn
     # rate limiter that guards it (core/ratelimit.py).
     api_keys: object | None = None
@@ -113,6 +117,15 @@ def create_app(config_overrides: dict | None = None, cfg: Config | None = None) 
         static_folder=str(Path(__file__).parent / "static"),
     )
     app.config.from_mapping(config.to_flask_config())
+
+    # Backstop for the composer's attachments (core/attachments.py caps each
+    # file individually): refuse an oversized request body before Werkzeug
+    # buffers it to disk, and answer with a readable line the chat UI shows.
+    app.config.setdefault("MAX_CONTENT_LENGTH", 128 * 1024 * 1024)
+
+    @app.errorhandler(413)
+    def _request_too_large(_error):
+        return "The attached files are too large for one message.", 413
 
     state = AppState(config=config)
     app.extensions["pengyplexity"] = state

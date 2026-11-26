@@ -757,3 +757,32 @@ class TestWebSharesTheTurnEngine:
         assert "model exploded" in resp.get_data(as_text=True)
         roles = [m["role"] for m in state.store.get_thread(thread["_id"])["messages"]]
         assert roles == ["user"]
+
+
+class TestThreadScopes:
+    """A thread's memory namespace travels with it (see core/memory.py)."""
+
+    def test_create_thread_with_a_scope(self, client, auth, state):
+        resp = client.post(
+            f"{API}/threads", json={"title": "RF", "scope": "guild:123"}, headers=auth
+        )
+        assert resp.status_code == 201
+        body = resp.get_json()
+        assert body["scope"] == "guild:123"
+        assert state.store.get_thread(body["id"])["scope"] == "guild:123"
+
+    def test_scope_defaults_to_empty(self, client, auth):
+        body = client.post(f"{API}/threads", json={"title": "Web"}, headers=auth).get_json()
+        assert body["scope"] == ""
+
+    def test_invalid_scope_is_refused(self, client, auth, state):
+        resp = client.post(
+            f"{API}/threads", json={"scope": "guild 123; drop"}, headers=auth
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["error"]["code"] == "invalid_request"
+        assert state.store.thread_count() == 0
+
+    def test_overlong_scope_is_refused(self, client, auth):
+        resp = client.post(f"{API}/threads", json={"scope": "g" * 65}, headers=auth)
+        assert resp.status_code == 400

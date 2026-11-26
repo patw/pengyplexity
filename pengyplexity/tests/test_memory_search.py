@@ -39,13 +39,15 @@ class _ScriptedStore(MemoryStore):
         self.signal_floor = floor
         self.signal_confident = confident
 
-    def search_hybrid(self, owner, query, limit=10, statuses=None, with_scores=False):
+    def search_hybrid(
+        self, owner, query, limit=10, statuses=None, scope="", with_scores=False
+    ):
         rows = self._rows[:limit]
         if with_scores:
             return rows
         return [(doc, score) for doc, score, _legs in rows]
 
-    def count(self, owner, statuses=None):
+    def count(self, owner, statuses=None, scope=""):
         return self._corpus
 
 

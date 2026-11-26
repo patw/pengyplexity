@@ -53,18 +53,25 @@ Rules:
 | `GET /api/v1/keys` | Your keys (`current: true` marks the one calling) |
 | `DELETE /api/v1/keys/<id>` | Revoke a key — including the calling one |
 | `GET /api/v1/threads?limit=&offset=` | Your threads, most recently updated first (`limit` 1–200, default 50) |
-| `POST /api/v1/threads` | Create a thread; body `{"title"?}`. Never reuses a blank one → `201` |
+| `POST /api/v1/threads` | Create a thread; body `{"title"?, "scope"?}`. Never reuses a blank one → `201` |
 | `GET /api/v1/threads/<id>` | A thread with its messages, each with `sources` and `artifacts` |
 | `PATCH /api/v1/threads/<id>` | Rename: `{"title"}` |
 | `DELETE /api/v1/threads/<id>` | Delete (stops a running turn first) → `204` |
-| `POST /api/v1/threads/<id>/messages` | **Ask a question**: `{"content", "stream"?}` |
+| `POST /api/v1/threads/<id>/messages` | **Ask a question**: `{"content", "stream"?, "client_tools"?}` |
+| `POST /api/v1/threads/<id>/tool_results/<call_id>` | Answer a [client tool](#client-tools) call: `{"content"}` → `204` |
 | `POST /api/v1/threads/<id>/stop` | Stop the running turn → `{"stopped": bool}` |
 | `GET /api/v1/threads/<id>/artifacts/<artifact_id>[?download=1]` | An artifact's file (confined to the thread's workspace, same guard as the web route) |
 | `GET /api/v1/memories?q=&limit=&offset=&all=1` | List your memories, or search them with `q` (`all=1` drops the relevance floor) |
 | `POST /api/v1/memories` | Create: `{"title", "summary", "body"?, "tags"?, "status"?}` → `201` |
 | `GET/PATCH/DELETE /api/v1/memories/<id>` | Read / edit (any subset of those fields) / delete |
 
-Thread objects carry `busy: true` while a turn is running in them.
+Thread objects carry `busy: true` while a turn is running in them, and
+`scope` — the memory namespace the thread's agent reads and writes (empty for
+the account-wide memories the web UI uses). The Discord bot passes
+`guild:<id>` so one server's memories never surface in another: threads are
+per conversation, and a conversation whose thread has a different scope is
+restarted rather than reused. `scope` accepts letters, digits, `_ . : -`, up
+to 64 characters.
 
 ## Asking a question
 
@@ -99,11 +106,59 @@ with the same events the browser gets, then one final `message` event:
 | `token` | `{"content"}` — the next piece of the answer |
 | `done` | `{"answer", "sources"}` — the agent finished |
 | `artifact` | `{"artifact_id", "filename", "kind", "mime", "url", "download_url"}` |
+| `client_tool_call` | `{"call_id", "name", "arguments"}` — the turn is waiting on one of your [client tools](#client-tools) |
 | `error` | `{"message"}` |
 | `message` | The non-streaming response body above: the answer **as saved** (including a `_[Stopped]_` note), plus `stopped` |
 
 Hanging up mid-stream is safe: whatever was written so far is saved with an
 `_[Interrupted]_` note and the thread stops being busy.
+
+## Client tools
+
+A streaming turn can offer the model tools that **the client** runs — for
+things only the client can reach. The Discord bot uses this to let the model
+search channel history: the server has no Discord access, the bot does.
+
+Send OpenAI-style function definitions with the question (the bare function
+object, or wrapped as `{"type": "function", "function": {…}}`):
+
+```json
+{"content": "what did Sam say about the deploy?", "stream": true,
+ "client_tools": [{"name": "search_channel_history",
+                   "description": "Search older messages in this Discord server…",
+                   "parameters": {"type": "object",
+                                  "properties": {"query": {"type": "string"}}}}]}
+```
+
+When the model calls one, the stream sends a `client_tool_call` event and the
+turn **pauses** until you answer it, from a separate request:
+
+```
+event: client_tool_call
+data: {"call_id": "ct_Xq…", "name": "search_channel_history", "arguments": {"query": "deploy"}}
+```
+
+```bash
+curl -X POST "$BASE/threads/$TID/tool_results/ct_Xq…" \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"content": "3 messages found: …"}'
+```
+
+`content` is exactly what the model sees as the tool's output, so report a
+failure the same way, as text. Keep reading the stream while you work — the
+answer continues on it once the result is in.
+
+- Streaming only: `client_tools` on a non-streaming request is a `400`.
+- At most 8 tools; names are 1–64 letters, digits, `_` or `-`, and may not
+  reuse a built-in tool's name (`web_search`, `read_file`, …) → `400`.
+- The `call_id` is the server's, scoped to your user and the thread. Answering
+  a call nobody is waiting on — unknown, already answered, timed out, or its
+  turn stopped — is `404 tool_call_not_found`.
+- A call not answered within `PENGYPLEXITY_CLIENT_TOOL_TIMEOUT` seconds
+  (default 60) reaches the model as an error and the turn carries on, so a
+  client that crashes mid-call costs one timeout, not a stuck thread.
+- Results are capped at `PENGYPLEXITY_TOOL_OUTPUT_MAX_CHARS`, like the
+  server's own tools.
 
 ## Limits
 

@@ -70,6 +70,17 @@ class ConversationMap:
         doc = self._col.find_one({"key": key})
         return doc.get("thread_id") if doc else None
 
+    def scope_for(self, key: str) -> str:
+        """The memory scope this conversation's thread was created with.
+
+        Empty when the key has no thread *and* for links made before scopes
+        existed — the caller compares this against the scope it wants and
+        starts a fresh thread on a mismatch, which is how an upgrade stops an
+        old, shared-memory thread from leaking into a server.
+        """
+        doc = self._col.find_one({"key": key})
+        return (doc.get("scope") if doc else "") or ""
+
     def _set(self, key: str, fields: dict) -> None:
         now = datetime.now(timezone.utc)
         if self._col.find_one({"key": key}):
@@ -77,8 +88,8 @@ class ConversationMap:
         else:
             self._col.insert({"key": key, **fields, "created": now, "updated": now})
 
-    def link(self, key: str, thread_id: str) -> None:
-        self._set(key, {"thread_id": thread_id, "turns": 0})
+    def link(self, key: str, thread_id: str, scope: str = "") -> None:
+        self._set(key, {"thread_id": thread_id, "turns": 0, "scope": scope})
 
     def record_turn(self, key: str) -> int:
         """Count a question asked in this conversation; returns the new total."""

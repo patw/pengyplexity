@@ -629,3 +629,52 @@ class TestRunStream:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# Images attached to the user's question
+# ---------------------------------------------------------------------------
+
+
+class TestAttachedImages:
+    @staticmethod
+    def _image():
+        from pengyplexity.core.vision import PendingImage
+
+        return PendingImage(
+            label="Attached image uploads/pic.png:", mime="image/png", b64="AAAA"
+        )
+
+    def test_run_attaches_images_to_the_user_message(self):
+        model = FakeModelClient(responses=[ChatResponse(content="ok")])
+        executor, _ = _fake_tool_executor()
+        agent = Agent(model=model, tool_executor=executor, workspace=Path("/ws"))
+
+        agent.run("what is this?", images=[self._image()])
+
+        content = model.last_call["messages"][-1]["content"]
+        assert isinstance(content, list)
+        assert content[0] == {"type": "text", "text": "what is this?"}
+        assert content[-1]["type"] == "image_url"
+        assert content[-1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    def test_run_stream_attaches_images_to_the_user_message(self):
+        model = FakeModelClient(responses=[ChatResponse(content="ok")])
+        executor, _ = _fake_tool_executor()
+        agent = Agent(model=model, tool_executor=executor, workspace=Path("/ws"))
+
+        for _event in agent.run_stream("what is this?", images=[self._image()]):
+            pass
+
+        content = model.last_call["messages"][-1]["content"]
+        assert isinstance(content, list)
+        assert content[-1]["type"] == "image_url"
+
+    def test_no_images_keeps_the_plain_string_message(self):
+        model = FakeModelClient(responses=[ChatResponse(content="ok")])
+        executor, _ = _fake_tool_executor()
+        agent = Agent(model=model, tool_executor=executor, workspace=Path("/ws"))
+
+        agent.run("plain question")
+
+        assert model.last_call["messages"][-1]["content"] == "plain question"
