@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import textwrap
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Iterator
@@ -170,10 +171,90 @@ _LEAKED_ARGS_RE = re.compile(
     r'</[^>]*\bparameter\b[^>]*>',
     re.DOTALL,
 )
+# The other shape the same templates leak — and the one that shows up most
+# often in this deployment (2026-11-25): one `<parameter>` per argument, each
+# with its own `string="true|false"` flag, instead of a single `arguments`
+# JSON blob. Observed verbatim:
+#   <| | DSLM | | parameter name="filename" string="true">chart.png</| | DSLM | | parameter>
+#   <| | DSLM | | parameter name="script" string="true">import matplotlib...</| | DSLM | | parameter>
+# Without this branch the whole block is left in the content as tag soup and
+# no tool ever runs.
+_LEAKED_PARAM_RE = re.compile(
+    r'<[^>]*\bparameter\b(?P<attrs>[^>]*)>(?P<value>.*?)'
+    r'</[^>]*\bparameter\b[^>]*>',
+    re.DOTALL,
+)
+_PARAM_NAME_RE = re.compile(r'\bname="(?P<name>[^"]*)"')
+_PARAM_STRING_RE = re.compile(r'\bstring="(?P<flag>[^"]*)"')
 # The wrapper tag around one or more <invoke> blocks (e.g. `<...calls>` /
 # `</...calls>`) — stripped from the displayed text once its contents have
 # been recovered as real tool calls.
-_LEAKED_WRAPPER_TAG_RE = re.compile(r'</?[^>]*\bcalls\b[^>]*>')
+_LEAKED_WRAPPER_TAG_RE = re.compile(r'</?[^>]*\b(?:(?:tool|function)_)?calls\b[^>]*>')
+# A tag that can open a leaked tool-call construct. Matched against one
+# complete tag (`<` through `>`), so prose comparisons/HTML rarely trip it.
+_LEAK_TAG_RE = re.compile(
+    r'<[^>]*\b(?:invoke|parameter|(?:(?:tool|function)_)?calls)\b[^>]*>', re.DOTALL
+)
+
+_UNSET = object()
+
+
+def _parse_arg_literal(raw: str) -> "Any":
+    """Parse one argument object: JSON first, then a Python literal.
+
+    The leaked template sometimes renders arguments as a Python dict literal
+    (single-quoted) rather than JSON. ``literal_eval`` is safe here — it only
+    parses a fixed set of Python literals, never executes code. Returns the
+    ``_UNSET`` sentinel when neither parses.
+    """
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    try:
+        return ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        return _UNSET
+
+
+def _parse_invoke_arguments(
+    body: str, allow_empty: bool = False
+) -> "Optional[Dict[str, Any]]":
+    """Extract one ``<invoke>`` block's arguments, in either leaked shape.
+
+    *allow_empty* accepts a block with no parameters at all as a real
+    zero-argument call (``<invoke name="directory_tree"></invoke>``), but only
+    when the caller knows the content is a leaked call (it saw the wrapper
+    tag) — otherwise a prose example would be eaten as a call.
+    """
+    args_m = _LEAKED_ARGS_RE.search(body)
+    if args_m is not None:
+        raw_args = args_m.group("args").strip()
+        if not raw_args:
+            return {}
+        parsed = _parse_arg_literal(raw_args)
+        return parsed if isinstance(parsed, dict) else None
+
+    params = list(_LEAKED_PARAM_RE.finditer(body))
+    if not params:
+        return {} if allow_empty else None
+
+    args: Dict[str, Any] = {}
+    for pm in params:
+        attrs = pm.group("attrs")
+        name_m = _PARAM_NAME_RE.search(attrs)
+        if name_m is None or not name_m.group("name"):
+            continue
+        value = pm.group("value")
+        flag_m = _PARAM_STRING_RE.search(attrs)
+        if flag_m is not None and flag_m.group("flag").lower() == "true":
+            # The template wraps the value in newlines; dedent so an
+            # indented script still parses at module level.
+            args[name_m.group("name")] = textwrap.dedent(value.strip("\n"))
+            continue
+        parsed = _parse_arg_literal(value.strip())
+        args[name_m.group("name")] = parsed if parsed is not _UNSET else value.strip()
+    return args or None
 
 
 def _parse_leaked_tool_calls(content: str) -> "tuple[str, List[ToolCall]]":
@@ -184,29 +265,20 @@ def _parse_leaked_tool_calls(content: str) -> "tuple[str, List[ToolCall]]":
     callers should treat that as "not a leak, just ordinary text".
     """
     tool_calls: List[ToolCall] = []
-    if "invoke" not in content or "parameter" not in content:
+    # "parameter" is not required: a real call can be zero-argument
+    # (<invoke name="directory_tree"></invoke>), and the wrapper tag alone is
+    # enough evidence that this is markup rather than prose.
+    if "invoke" not in content:
         return content, tool_calls
 
     cleaned = content
+    wrapped = _LEAKED_WRAPPER_TAG_RE.search(content) is not None
     for i, m in enumerate(_LEAKED_INVOKE_RE.finditer(content)):
         name = m.group("name")
-        args_m = _LEAKED_ARGS_RE.search(m.group("body"))
-        if not name or not args_m:
+        if not name:
             continue
-        raw_args = args_m.group("args").strip()
-        try:
-            args = json.loads(raw_args)
-        except (json.JSONDecodeError, ValueError):
-            try:
-                # The leaked template sometimes renders the arguments as a
-                # Python dict literal (single-quoted) rather than JSON.
-                # literal_eval is safe here — it only parses a fixed set of
-                # Python literals (dict/list/str/num/...), never executes
-                # code.
-                args = ast.literal_eval(raw_args)
-            except (ValueError, SyntaxError):
-                continue
-        if not isinstance(args, dict):
+        args = _parse_invoke_arguments(m.group("body"), allow_empty=wrapped)
+        if args is None:
             continue
         tool_calls.append(ToolCall(id=f"leaked-{i}", name=name, arguments=args))
         cleaned = cleaned.replace(m.group(0), "")
@@ -215,6 +287,66 @@ def _parse_leaked_tool_calls(content: str) -> "tuple[str, List[ToolCall]]":
         return content, tool_calls
     cleaned = _LEAKED_WRAPPER_TAG_RE.sub("", cleaned).strip()
     return cleaned, tool_calls
+
+
+class _LeakFilter:
+    """Withhold leaked tool-call markup from a live token stream.
+
+    Deltas arrive in arbitrary fragments, and a leaked block cannot be
+    recognized with a lookahead: by the time the whole block is on screen it
+    has already been streamed to the browser (and appended to the stored
+    message). So this yields text only up to the first tag that could open a
+    leaked invocation, then holds everything from there until the round-trip
+    ends. :meth:`finish` runs the held text through the same recovery parser
+    as the non-streaming path and returns what should still be shown —
+    usually prose that followed the block, often nothing.
+    """
+
+    def __init__(self) -> None:
+        self._held = ""
+        self._quarantined = False
+
+    def feed(self, chunk: str) -> str:
+        if self._quarantined:
+            self._held += chunk
+            return ""
+        self._held += chunk
+        out: List[str] = []
+        while True:
+            start = self._held.find("<")
+            if start == -1:
+                out.append(self._held)
+                self._held = ""
+                break
+            if start:
+                out.append(self._held[:start])
+                self._held = self._held[start:]
+            end = self._held.find(">")
+            if end == -1:
+                # Wait for the rest of the tag. A lone `<` longer than this
+                # is prose ("1 < 2 and counting"), not markup.
+                if len(self._held) > 200:
+                    out.append(self._held)
+                    self._held = ""
+                break
+            tag = self._held[: end + 1]
+            if _LEAK_TAG_RE.search(tag):
+                self._quarantined = True
+                break
+            out.append(tag)
+            self._held = self._held[end + 1 :]
+        return "".join(out)
+
+    @property
+    def quarantined(self) -> bool:
+        return self._quarantined
+
+    def finish(self) -> str:
+        held, self._held = self._held, ""
+        if not self._quarantined:
+            return held
+        cleaned, _calls = _parse_leaked_tool_calls(held)
+        return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +430,11 @@ class OpenAIModelClient(ModelClient):
                 api_key=self.api_key or "not-needed",
                 timeout=self.timeout,
                 max_retries=2,
+                # Some upstreams answer a zstd-compressed body without a Content-Encoding
+                # header. httpx then hands the raw bytes to json.loads and the turn dies with
+                # UnicodeDecodeError, which surfaces as an empty answer. Ask for no
+                # compression: JSON replies are small and correctness beats bytes here.
+                default_headers={"Accept-Encoding": "identity"},
             )
         return self._client
 
@@ -399,6 +536,8 @@ class OpenAIModelClient(ModelClient):
             stream = self.client.chat.completions.create(**kwargs)
 
         content_parts: List[str] = []
+        shown_parts: List[str] = []
+        leak_filter = _LeakFilter()
         # index -> {"id", "name", "arguments"}
         partial: Dict[int, Dict[str, str]] = {}
         usage: Dict[str, int] = {}
@@ -419,7 +558,10 @@ class OpenAIModelClient(ModelClient):
             content = getattr(delta, "content", None)
             if content:
                 content_parts.append(content)
-                yield content
+                visible = leak_filter.feed(content)
+                if visible:
+                    shown_parts.append(visible)
+                    yield visible
             for tc in getattr(delta, "tool_calls", None) or []:
                 slot = partial.setdefault(
                     tc.index if tc.index is not None else 0,
@@ -450,12 +592,23 @@ class OpenAIModelClient(ModelClient):
             )
 
         text = "".join(content_parts)
-        if not tool_calls:
-            # Same recovery as the non-streaming path: a backend whose
-            # tool-call template isn't wired up leaks the markup into content.
-            cleaned, tool_calls = _parse_leaked_tool_calls(text)
-            if tool_calls:
-                text = cleaned
+        # Same recovery as the non-streaming path: a backend whose tool-call
+        # template isn't wired up leaks the markup into content instead of
+        # the structured field. Clean it out of the assistant text even when
+        # structured calls were present, so the next round-trip never echoes
+        # tag soup back to the model.
+        _cleaned, leaked_calls = _parse_leaked_tool_calls(text)
+        if leaked_calls:
+            if not tool_calls:
+                tool_calls = leaked_calls
+        tail = leak_filter.finish()
+        if tail:
+            shown_parts.append(tail)
+            yield tail
+        # What was shown is what this round-trip "said": keeping the two in
+        # lockstep means the stored/persisted answer and the assistant
+        # history never disagree with the tokens the client already has.
+        text = "".join(shown_parts)
         return ChatResponse(content=text, tool_calls=tool_calls, usage=usage)
 
     def generate_title(self, text: str) -> str:
