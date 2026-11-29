@@ -10,6 +10,9 @@ inside :func:`create_app` so tests can construct a fully-faked app.
 
 from __future__ import annotations
 
+import logging
+import os
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -117,6 +120,18 @@ def create_app(config_overrides: dict | None = None, cfg: Config | None = None) 
         static_folder=str(Path(__file__).parent / "static"),
     )
     app.config.from_mapping(config.to_flask_config())
+
+    # Make our own INFO lines (one per turn: iterations/finish_reason/capped —
+    # see turns.persist_answer) actually reach the journal. Without a root
+    # handler, logging's last-resort handler drops everything below WARNING, so
+    # the turn line and every sandbox/tool warning were invisible in
+    # `journalctl`. No-op when something else (pytest, a WSGI server, the
+    # reloader) already configured logging.
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=os.environ.get("PENGYPLEXITY_LOG_LEVEL", "INFO").upper(),
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
 
     # Backstop for the composer's attachments (core/attachments.py caps each
     # file individually): refuse an oversized request body before Werkzeug

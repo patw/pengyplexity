@@ -37,6 +37,29 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from .modelclient import ChatResponse, ModelClient, ToolCall
 
 # ---------------------------------------------------------------------------
+# Late-turn nudges
+# ---------------------------------------------------------------------------
+# Injected as a user message once the tool budget is nearly spent. Without
+# them the final round-trip is wasted: the model, told nothing, fires one more
+# tool call whose result it will never see, and the user gets the bare
+# "[Stopped...]" placeholder even though the work was nearly done. Only long
+# turns pay these tokens.
+_ONE_TOOL_LEFT = (
+    "One tool call left in this turn, and the reply after it has to be your "
+    "final answer. Spend it only on something you still need, then write."
+)
+#: Appended to the answer when the round-trip cap was reached. Imported by
+#: turns.py so "did this turn saturate the cap?" is one constant, not a literal
+#: grepped for in two places.
+CAPPED_NOTE = "[Stopped: reached maximum iterations]"
+_NO_TOOLS_LEFT = (
+    "Your tool budget for this turn is spent: no tools are available for this "
+    "reply. Answer now, in text, from what you already have. Do not emit a "
+    "tool call — there are no tools to run it. If something you needed is "
+    "missing, say which part is missing and answer the rest."
+)
+
+# ---------------------------------------------------------------------------
 # System prompt
 # ---------------------------------------------------------------------------
 
@@ -192,7 +215,9 @@ class Agent:
         operations are confined here.
     max_iterations:
         Hard cap on model round-trips (default 12). Prevents runaway
-        tool-call loops.
+        tool-call loops. The last round-trip is a tools-free wrap-up: the
+        model is told to answer with what it has, so a saturated turn still
+        yields a real (if possibly incomplete) answer.
     tools:
         Optional list of tool schemas (OpenAI function-calling format).
         If None, the agent will use an empty list (the caller is
@@ -229,6 +254,10 @@ class Agent:
         # turn unwinds through ordinary control flow and the text produced so
         # far is kept rather than lost mid-write.
         self.cancel = cancel
+        # Round-trips this turn actually used. Set as the turn runs and read by
+        # the persistence layer, so a turn that saturates the cap is visible in
+        # the store and the journal instead of only as a placeholder string.
+        self._last_iterations = 0
         # This turn's API-client tools (a ClientToolSession), set per request
         # by turns.begin_turn. Only the streaming path can run them: the call
         # has to reach the client as an event before the turn waits on it.
@@ -290,14 +319,22 @@ class Agent:
                     messages=messages,
                 )
             iterations += 1
+            self._last_iterations = iterations
             # On the last allowed round-trip, don't offer tools at all: the
             # model has nowhere left to spend another tool call anyway (the
             # loop is about to end), so withholding tools forces it to
             # synthesize a real answer from whatever it already gathered
             # instead of firing off one more search that would just get cut
             # off, leaving the user with the bare "[Stopped...]" placeholder.
-            is_last_iteration = i == self.max_iterations - 1
+            # Telling it so is what makes that work — a silently tools-free
+            # request just gets a tool call leaked as markup (see below).
+            remaining_after = self.max_iterations - iterations
+            is_last_iteration = remaining_after <= 0
             call_tools = None if is_last_iteration else (self.tools if self.tools else None)
+            if is_last_iteration:
+                messages.append({"role": "user", "content": _NO_TOOLS_LEFT})
+            elif remaining_after == 1:
+                messages.append({"role": "user", "content": _ONE_TOOL_LEFT})
             response = self.model.chat(messages, tools=call_tools)
 
             if response.content:
@@ -311,6 +348,14 @@ class Agent:
                     iterations=iterations,
                     messages=messages,
                 )
+
+            if is_last_iteration:
+                # Tools were withheld, so a call here can only be markup a
+                # backend leaked as text that the client recovered. Running it
+                # would spend a tool call whose result the model never sees and
+                # still end the turn without an answer, so end it here with
+                # whatever prose came alongside.
+                break
 
             # Append the assistant's tool-call message.
             messages.append(_assistant_tool_call_message(response))
@@ -332,7 +377,7 @@ class Agent:
                 messages.append(image_message)
 
         # Hit the iteration cap — return whatever the model said so far.
-        answer_parts.append("[Stopped: reached maximum iterations]")
+        answer_parts.append(CAPPED_NOTE)
         return AgentResult(
             answer="\n\n".join(answer_parts),
             sources=sources,
@@ -386,10 +431,18 @@ class Agent:
             # See `run()` — withhold tools on the last allowed round-trip so
             # the model is forced to synthesize a real answer from whatever
             # it has instead of firing off one more tool call that would
-            # just get cut off.
-            is_last_iteration = i == self.max_iterations - 1
+            # just get cut off. The nudge is what makes that stick: with no
+            # instruction, a tools-free request comes back as a tool call
+            # leaked into the text (see the last-iteration branch below).
+            remaining_after = self.max_iterations - (i + 1)
+            is_last_iteration = remaining_after <= 0
             offered = [*self.tools, *(self.client_tools.schemas if self.client_tools else [])]
             call_tools = None if is_last_iteration else (offered or None)
+            if is_last_iteration:
+                messages.append({"role": "user", "content": _NO_TOOLS_LEFT})
+            elif remaining_after == 1:
+                messages.append({"role": "user", "content": _ONE_TOOL_LEFT})
+            self._last_iterations = i + 1
 
             if self._cancelled:
                 self._last_sources = sources
@@ -432,6 +485,14 @@ class Agent:
             if not response.has_tool_calls:
                 self._last_sources = sources
                 return
+
+            if is_last_iteration:
+                # See `run()`: tools were withheld, so this call is markup the
+                # backend leaked as text and the client recovered. Executing it
+                # costs a tool call whose result the model never sees and still
+                # leaves the turn without an answer.
+                self._last_sources = sources
+                break
 
             # Tool-calling turn: emit an activity signal then execute.
             messages.append(_assistant_tool_call_message(response))
@@ -477,7 +538,7 @@ class Agent:
         self._last_sources = sources
         if any_content:
             yield AgentStreamEvent("token", {"content": "\n\n"})
-        yield AgentStreamEvent("token", {"content": "[Stopped: reached maximum iterations]"})
+        yield AgentStreamEvent("token", {"content": CAPPED_NOTE})
 
     @property
     def _cancelled(self) -> bool:

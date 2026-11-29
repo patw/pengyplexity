@@ -19,6 +19,9 @@ from pathlib import Path
 import pytest
 
 from pengyplexity.core.agent import (
+    CAPPED_NOTE,
+    _NO_TOOLS_LEFT,
+    _ONE_TOOL_LEFT,
     SYSTEM_PROMPT,
     Agent,
     AgentResult,
@@ -258,8 +261,14 @@ class TestIterationCap:
         # Stopped at the cap.
         assert result.iterations == 3
         assert "Stopped" in result.answer or "maximum" in result.answer.lower()
-        # Exactly 3 tool executions (one per iteration).
-        assert len(calls) == 3
+        # 2 tool executions, not 3: the last round-trip withholds tools, and a
+        # tool call offered anyway (a backend leaking markup as text — see
+        # test_wrap_up_does_not_run_a_recovered_call) must not be run, because
+        # the model would never see the result.
+        assert len(calls) == 2
+        # The wrap-up request was tools-free and said so.
+        assert model.calls[-1]["tools"] is None
+        assert _NO_TOOLS_LEFT in model.calls[-1]["messages"][-1]["content"]
 
     def test_custom_max_iterations(self):
         model = FakeModelClient(
@@ -278,7 +287,10 @@ class TestIterationCap:
         )
         result = agent.run("cap at 1")
         assert result.iterations == 1
-        assert len(calls) == 1
+        # max_iterations=1 is the wrap-up round only: nothing is executed, and
+        # the answer is the cap note rather than a spent tool call.
+        assert len(calls) == 0
+        assert CAPPED_NOTE in result.answer
 
     def test_last_iteration_withholds_tools_to_force_synthesis(self):
         # A more realistic model: it only avoids returning tool_calls when

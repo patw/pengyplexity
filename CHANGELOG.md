@@ -145,6 +145,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The last round-trip of a turn is now a real answer, not a spent tool
+  call.** `max_agent_iterations` still caps the loop, but the final round
+  offers no tools *and says so*, and a tool call that arrives anyway is
+  dropped instead of executed. Before this, a saturated turn was guaranteed
+  to end with nothing but `[Stopped: reached maximum iterations]`: the model
+  was told nothing, fired one more call, the call ran (its result unseen),
+  and the loop ended. A backend that leaks its tool calls as text made it
+  certain — the leak parser recovered them even with no tools offered — which
+  is how a nearly-finished turn came to show the user no answer at all. The
+  model now gets a one-line nudge when a single tool call is left ("spend it,
+  then write") and a hard one on the last round ("no tools left, answer
+  from what you have"). Measured against the configured model: 3 of 3
+  otherwise-capped turns answered in prose and named what they could not
+  finish.
+- **Every turn records how many round-trips it used** (`iterations` on the
+  assistant message) and logs one line — `turn thread=… iterations=…
+  finish_reason=… capped=…`. A saturated turn used to be recognizable only
+  by grepping for the placeholder string, and a turn that used 11 of 12 was
+  indistinguishable from one that used 3, so "is the cap right?" had no
+  data behind it. Logging is configured in `create_app` (INFO by default,
+  `PENGYPLEXITY_LOG_LEVEL` to change it): with no root handler, everything
+  below WARNING was being dropped from the journal, including the sandbox
+  and empty-turn warnings.
 - **Leaked tool calls are recovered in both shapes, and never streamed.**
   A backend whose tool-call chat template is not wired up leaks the call as
   text instead of the structured field — most often one `<parameter>` per

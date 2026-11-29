@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from pengyplexity.core.agent import CAPPED_NOTE
 from pengyplexity.turns import NO_ANSWER_NOTE, persist_answer
 
 
@@ -21,9 +22,10 @@ class FakeStore:
 
 
 class FakeAgent:
-    def __init__(self, finish_reason=None, sources=None) -> None:
+    def __init__(self, finish_reason=None, sources=None, iterations=0) -> None:
         self._last_finish_reason = finish_reason
         self._last_sources = sources or []
+        self._last_iterations = iterations
 
 
 def test_blank_answer_is_replaced_with_a_visible_note(caplog):
@@ -64,3 +66,28 @@ def test_stopped_turn_with_no_text_stores_the_stop_note():
     store = FakeStore()
     persist_answer(store, "t4", FakeAgent(), [], Cancelled())
     assert store.calls[0]["content"] == "_[Stopped]_"
+
+
+def test_round_trip_count_is_stored_and_logged(caplog):
+    """A turn records how much of the cap it used, and the journal says so.
+
+    Without this, a saturated turn is only visible as a placeholder string and
+    "is the cap the right number?" cannot be answered from the store.
+    """
+    store = FakeStore()
+    with caplog.at_level(logging.INFO):
+        persist_answer(store, "t9", FakeAgent(iterations=11), ["Partial answer"], None)
+
+    assert store.calls[0]["iterations"] == 11
+    assert "iterations=11" in caplog.text
+    assert "capped=False" in caplog.text
+
+
+def test_a_capped_turn_is_logged_as_capped(caplog):
+    store = FakeStore()
+    with caplog.at_level(logging.INFO):
+        persist_answer(store, "t10", FakeAgent(iterations=12),
+                       ["Some work\n\n", CAPPED_NOTE], None)
+
+    assert store.calls[0]["iterations"] == 12
+    assert "capped=True" in caplog.text

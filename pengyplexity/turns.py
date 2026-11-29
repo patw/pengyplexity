@@ -31,6 +31,7 @@ NO_ANSWER_NOTE = (
 )
 
 from .core.attachments import prepare_attachment_context
+from .core.agent import CAPPED_NOTE
 from .core.streaming import StreamEvent, agent_events
 from .sandbox import confine
 
@@ -302,6 +303,17 @@ def persist_answer(
         store.append_message(
             thread_id, "assistant", answer,
             sources=getattr(agent, "_last_sources", None) or [],
+            iterations=getattr(agent, "_last_iterations", None),
+        )
+        # One line per turn, so the distribution of round-trips stops being
+        # invisible: `iterations` is how much of the cap this turn used, and
+        # `capped` is the placeholder's own condition rather than a guess.
+        log.info(
+            "turn thread=%s iterations=%s finish_reason=%s capped=%s",
+            thread_id,
+            getattr(agent, "_last_iterations", None),
+            getattr(agent, "_last_finish_reason", None),
+            CAPPED_NOTE in answer,
         )
     except Exception:  # noqa: BLE001
         # Never let bookkeeping raise out of a generator that is already

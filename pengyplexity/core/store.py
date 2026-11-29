@@ -182,12 +182,19 @@ class Store:
         msg_type: str = "text",
         sources: Optional[List[Dict[str, str]]] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        iterations: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Append a message to a thread and update the thread's ``updated`` timestamp.
 
         *attachments* records files the user attached to the question (see
         ``core/attachments.py``): their stored name, workspace path, kind and
         size, so the chat can render them again after a reload.
+
+        *iterations* is how many model round-trips the turn used (assistant
+        messages only). It is recorded so a turn that saturated the iteration
+        cap can be counted — otherwise a stopped turn is only recognizable by
+        the placeholder string in its text, and a turn that used 11 of 12 is
+        indistinguishable from one that used 3.
 
         Returns the updated thread doc, or None if the thread doesn't exist.
         """
@@ -206,6 +213,8 @@ class Store:
             message["attachments"] = [
                 a.to_dict() if hasattr(a, "to_dict") else dict(a) for a in attachments
             ]
+        if iterations is not None:
+            message["iterations"] = int(iterations)
         messages = thread.get("messages", [])
         messages.append(message)
         self._threads.replace_one(
